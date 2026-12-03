@@ -32,7 +32,7 @@ import {
 
 declare const __APP_VERSION__: string;
 import { mountEditor } from "./editor";
-import { mountRecording } from "./recording";
+import { mountRecording, type RecordingTransition } from "./recording";
 import { mountRegionPicker } from "./region-picker";
 
 import { t, setLanguage, dateLocale } from "./i18n";
@@ -59,7 +59,7 @@ const app = document.querySelector<HTMLDivElement>("#app")!;
 const query = new URLSearchParams(location.search);
 
 if (query.has("pickRegion")) {
-  mountRegionPicker(app, Number(query.get("pickRegion")));
+  mountRegionPicker(app);
 } else if (query.has("capture") || query.has("demo")) {
   document.body.classList.add("capture-mode");
   document.documentElement.classList.add("capture-mode");
@@ -376,6 +376,7 @@ async function start() {
     type BannerState = {
       recording: boolean;
       paused: boolean;
+      transition?: RecordingTransition | null;
       pendingPath: string | null;
       elapsedSeconds: number;
       error: string | null;
@@ -388,13 +389,16 @@ async function start() {
       const time = state
         ? `${Math.floor(state.elapsedSeconds / 60)}:${String(state.elapsedSeconds % 60).padStart(2, "0")}`
         : "";
-      label.textContent = !state
-        ? ""
-        : state.recording
-          ? t(state.paused ? "banner.paused" : "banner.recording", { time })
-          : state.pendingPath
-            ? t("banner.ready")
-            : t("banner.stopped");
+      const transitionLabels = {
+        starting: "banner.starting",
+        stopping: "rec.state.stopping",
+        pausing: "rec.pausing",
+        resuming: "rec.resuming",
+      } as const;
+      if (!state) label.textContent = "";
+      else if (state.transition) label.textContent = t(transitionLabels[state.transition]);
+      else if (state.recording) label.textContent = t(state.paused ? "banner.paused" : "banner.recording", { time });
+      else label.textContent = t(state.pendingPath ? "banner.ready" : "banner.stopped");
       pause.textContent = paused ? t("banner.resume") : t("banner.pause");
       stop.textContent = stopping ? t("banner.stopping") : t("banner.stop");
     }
@@ -405,18 +409,18 @@ async function start() {
       try {
         const state = await invoke<BannerState>("recording_status");
         lastState = state;
-        banner.hidden = !state.recording && !state.pendingPath && !state.error;
+        banner.hidden = !state.recording && !state.transition && !state.pendingPath && !state.error;
         paused = state.paused;
-        banner.dataset.state = state.recording
+        banner.dataset.state = state.recording || state.transition
           ? "recording"
           : state.error
             ? "error"
             : "pending";
         renderBannerLabels();
         stop.hidden = !state.recording;
-        stop.disabled = stopping;
+        stop.disabled = stopping || !!state.transition;
         pause.hidden = !state.recording;
-        pause.disabled = stopping;
+        pause.disabled = stopping || !!state.transition;
         lastPollError = "";
       } catch (error) {
         // Poll runs every 1.5s: surface each distinct failure only once.

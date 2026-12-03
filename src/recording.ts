@@ -1,7 +1,7 @@
 import "./recording.css";
-import { t } from "./i18n";
+import { dateLocale, t } from "./i18n";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { regionPixelSize, type Rect } from "./region-picker";
 import {
   createElement,
   Video,
@@ -10,24 +10,51 @@ import {
   RefreshCw,
   Square,
   Download,
+  Trash2,
+  TriangleAlert,
 } from "lucide";
 
-interface Sources {
-  monitors: { id: number; name: string; width: number; height: number }[];
+export interface Sources {
+  monitors: { id: number; name: string; width: number; height: number; primary?: boolean; scaleFactor?: number }[];
   audioDevices: string[];
+  audioMessage?: string | null;
   available: boolean;
   message: string | null;
 }
+export type RecordingTransition = "starting" | "pausing" | "resuming" | "stopping";
+
 interface Status {
   recording: boolean;
   paused: boolean;
+  transition?: RecordingTransition | null;
   pendingPath: string | null;
+  pendingName?: string | null;
+  pendingBytes?: number | null;
+  pendingModified?: string | null;
   elapsedSeconds: number;
   error: string | null;
 }
-type Operation = "starting" | "stopping" | "saving" | "pausing" | "resuming" | null;
+type Operation = RecordingTransition | "saving" | "deleting" | "picking";
 type Feedback = { text: string; tone: "neutral" | "success" | "error" };
-const recordingDraft = { mode: "video", monitor: "", audio: "" };
+export type Mode = "video" | "audio";
+export type Area = "full" | "selected";
+export interface Choice {
+  mode: Mode;
+  monitor: string;
+  audio: string;
+  area: Area;
+  /** Last picked area (logical pixels of `monitor`), remembered with "Alan seç". */
+  region?: Rect | null;
+}
+function storedRect(value: unknown): Rect | null {
+  if (!value || typeof value !== "object") return null;
+  const r = value as Record<string, unknown>;
+  const n = [r.x, r.y, r.width, r.height];
+  if (!n.every((v) => typeof v === "number" && Number.isFinite(v))) return null;
+  if ((r.width as number) < 2 || (r.height as number) < 2) return null;
+  return { x: r.x as number, y: r.y as number, width: r.width as number, height: r.height as number };
+}
+const STORAGE_KEY = "byshoot.recording.choice";
 
 export function elapsedLabel(seconds: number) {
   return `${Math.floor(seconds / 60)
@@ -35,32 +62,118 @@ export function elapsedLabel(seconds: number) {
     .padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
 }
 
+/** Turn a stored (possibly stale or corrupt) choice into a valid one for the sources now available. */
+export function resolveChoice(
+  stored: unknown,
+  sources: Pick<Sources, "monitors" | "audioDevices">,
+): Choice {
+  const raw = (stored && typeof stored === "object" ? stored : {}) as Record<string, unknown>;
+  const mode: Mode = raw.mode === "audio" ? "audio" : "video";
+  const storedMonitor = typeof raw.monitor === "string" ? raw.monitor : "";
+  const monitor = sources.monitors.some((m) => String(m.id) === storedMonitor)
+    ? storedMonitor
+    : String((sources.monitors.find((m) => m.primary) ?? sources.monitors[0])?.id ?? "");
+  const storedAudio = typeof raw.audio === "string" ? raw.audio : "";
+  let audio = sources.audioDevices.includes(storedAudio) ? storedAudio : "";
+  if (mode === "audio" && !audio) audio = sources.audioDevices[0] ?? "";
+  const area: Area = raw.area === "selected" && mode === "video" ? "selected" : "full";
+  // A remembered area only applies to the monitor it was picked on.
+  const region = area === "selected" && monitor === storedMonitor ? storedRect(raw.region) : null;
+  return { mode, monitor, audio, area, region };
+}
+
+export function loadStoredChoice(): unknown {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null");
+  } catch {
+    return null;
+  }
+}
+function storeChoice(choice: Choice) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(choice));
+  } catch {
+    /* storage unavailable: choices are simply not remembered */
+  }
+}
+
+export function formatBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024,
+    i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i++;
+  }
+  return `${value.toFixed(value < 10 ? 1 : 0)} ${units[i]}`;
+}
+
+function pendingMeta(status: Status) {
+  const parts: string[] = [];
+  if (status.pendingBytes != null) parts.push(formatBytes(status.pendingBytes));
+  if (status.pendingModified) {
+    const d = new Date(status.pendingModified);
+    if (!Number.isNaN(d.getTime()))
+      parts.push(d.toLocaleString(dateLocale(), { dateStyle: "medium", timeStyle: "short" }));
+  }
+  return parts.join(" · ");
+}
+
+const FFMPEG_COMMANDS = ["winget install Gyan.FFmpeg", "scoop install ffmpeg"];
+
 export function mountRecording(container: HTMLElement): () => void {
   container.innerHTML = `<section class="recording-view" aria-labelledby="recording-heading">
   <header class="recording-heading"><h1 id="recording-heading">${t("rec.title")}</h1><p>${t("rec.subtitle")}</p></header>
-  <fieldset class="recording-mode"><legend class="sr-only">${t("rec.modeLabel")}</legend>
-   <label><input type="radio" name="recording-mode" value="video" checked><span data-icon="video"></span><span>${t("rec.modeVideo")}</span><small>MP4</small></label>
-   <label><input type="radio" name="recording-mode" value="audio"><span data-icon="mic"></span><span>${t("rec.modeAudio")}</span><small>WAV</small></label>
-  </fieldset>
-  <div class="recording-fields">
-   <label data-screen-label><span class="recording-field-label"><span data-icon="monitor"></span>${t("rec.screen")}</span><select data-screen aria-label="${t("rec.screenAria")}" disabled><option value="">${t("rec.screensLoading")}</option></select></label>
-   <label data-region-label><span class="recording-field-label">${t("rec.area")}</span><select data-region><option value="full">${t("rec.areaFull")}</option><option value="selected">${t("rec.areaSelected")}</option></select><button type="button" data-pick hidden>${t("rec.pickArea")}</button><span data-region-size></span></label>
-   <label><span class="recording-field-label"><span data-icon="mic"></span>${t("rec.audioInput")}</span><select data-audio aria-describedby="recording-audio-hint" disabled><option value="">${t("rec.noAudio")}</option></select></label>
-  </div>
-  <p id="recording-audio-hint" class="recording-input-hint"></p>
-  <details class="recording-help"><summary>${t("rec.helpSummary")}</summary><p>${t("rec.helpBody")}</p></details>
-  <div class="recording-controls">
-   <div class="recording-state"><span class="recording-indicator" aria-hidden="true"></span><span data-state>${t("rec.state.preparing")}</span><output class="recording-clock" role="timer" aria-live="off" aria-label="${t("rec.clockLabel")}">00:00</output></div>
-   <div class="recording-buttons">
-    <button class="recording-primary" data-start disabled><span class="recording-button-dot" aria-hidden="true"></span><span data-start-label>${t("rec.start")}</span></button>
-    <button class="recording-stop" data-stop hidden><span data-icon="square"></span><span data-stop-label>${t("rec.stop")}</span></button>
-    <button class="recording-refresh" data-pause hidden>${t("rec.pause")}</button>
-    <button class="recording-primary" data-save hidden><span data-icon="download"></span><span data-save-label>${t("rec.saveFile")}</span></button>
-    <button class="recording-refresh" data-refresh aria-label="${t("rec.refreshAria")}"><span data-icon="refresh"></span><span data-refresh-label>${t("rec.refresh")}</span></button>
+  <div class="recording-card" data-card>
+   <div class="recording-state"><span class="recording-indicator" aria-hidden="true"></span><span data-state></span><output class="recording-clock" role="timer" aria-live="off" aria-label="${t("rec.clockLabel")}">00:00</output></div>
+   <div class="recording-pending" data-pending hidden>
+    <strong data-pending-name></strong><span data-pending-meta></span>
+    <p>${t("rec.pendingNote")}</p>
+    <div class="recording-actions">
+     <button type="button" class="recording-primary" data-save><span data-icon="download"></span><span data-save-label>${t("rec.saveFile")}</span></button>
+     <button type="button" class="recording-danger" data-delete><span data-icon="trash"></span><span data-delete-label>${t("rec.delete")}</span></button>
+    </div>
+   </div>
+   <div class="recording-actions" data-live hidden>
+    <button type="button" class="recording-stop" data-stop><span data-icon="square"></span><span data-stop-label>${t("rec.stop")}</span></button>
+    <button type="button" data-pause></button>
    </div>
   </div>
+  <div class="recording-error" data-error role="alert" hidden>
+   <div class="recording-error-head"><span data-icon="alert"></span><strong data-error-title></strong></div>
+   <pre data-error-text></pre>
+   <button type="button" data-retry>${t("rec.retry")}</button>
+  </div>
+  <div class="recording-error recording-ffmpeg" data-ffmpeg hidden>
+   <div class="recording-error-head"><span data-icon="alert"></span><strong data-ffmpeg-title></strong></div>
+   <p data-ffmpeg-body></p>
+   <div data-ffmpeg-commands>${FFMPEG_COMMANDS.map((c) => `<code>${c}</code>`).join(`<span>${t("rec.ffmpegOr")}</span>`)}</div>
+   <button type="button" data-recheck>${t("rec.recheck")}</button>
+  </div>
+  <div class="recording-controls" data-controls>
+   <div class="recording-segment" role="group" aria-label="${t("rec.modeLabel")}">
+    <button type="button" data-mode="video" aria-pressed="true"><span data-icon="video"></span>${t("rec.modeVideo")}<small>MP4</small></button>
+    <button type="button" data-mode="audio" aria-pressed="false"><span data-icon="mic"></span>${t("rec.modeAudio")}<small>WAV</small></button>
+   </div>
+   <div class="recording-fields">
+    <label data-screen-label><span class="recording-field-label"><span data-icon="monitor"></span>${t("rec.screen")}</span><select data-screen aria-label="${t("rec.screenAria")}" disabled><option value="">${t("rec.screensLoading")}</option></select></label>
+    <div data-region-label class="recording-field"><span class="recording-field-label">${t("rec.area")}</span>
+     <div class="recording-segment recording-segment-small" role="group" aria-label="${t("rec.area")}">
+      <button type="button" data-area="full" aria-pressed="true">${t("rec.areaFull")}</button>
+      <button type="button" data-area="selected" aria-pressed="false">${t("rec.areaSelected")}</button>
+     </div>
+     <div class="recording-region-line" data-region-tools hidden><button type="button" data-pick>${t("rec.pickArea")}</button><span data-region-size role="status"></span></div>
+    </div>
+    <label><span class="recording-field-label"><span data-icon="mic"></span>${t("rec.audioInput")}</span><select data-audio aria-describedby="recording-audio-hint" disabled><option value="">${t("rec.noAudio")}</option></select></label>
+   </div>
+   <p id="recording-audio-hint" class="recording-input-hint"></p>
+   <details class="recording-help"><summary>${t("rec.helpSummary")}</summary><p>${t("rec.helpBody")}</p></details>
+   <button type="button" class="recording-start" data-start disabled><span class="recording-spinner" aria-hidden="true"></span><span class="recording-button-dot" aria-hidden="true"></span><span data-start-label>${t("rec.start")}</span></button>
+   <div class="recording-sub"><button type="button" class="recording-refresh" data-refresh aria-label="${t("rec.refreshAria")}"><span data-icon="refresh"></span><span data-refresh-label>${t("rec.refresh")}</span></button></div>
+  </div>
   <p class="recording-status" role="status" aria-live="polite" aria-atomic="true"></p>
-  <details class="recording-recovery" hidden><summary>${t("rec.recoverySummary")}</summary><p>${t("rec.recoveryBody")}</p><code></code></details>
  </section>`;
   const root = container.querySelector<HTMLElement>(".recording-view")!;
   const icons = {
@@ -70,6 +183,8 @@ export function mountRecording(container: HTMLElement): () => void {
     refresh: RefreshCw,
     square: Square,
     download: Download,
+    trash: Trash2,
+    alert: TriangleAlert,
   };
   root.querySelectorAll<HTMLElement>("[data-icon]").forEach((el) => {
     const svg = createElement(icons[el.dataset.icon as keyof typeof icons]);
@@ -78,37 +193,36 @@ export function mountRecording(container: HTMLElement): () => void {
     svg.setAttribute("stroke-width", "1.7");
     el.replaceWith(svg);
   });
-  const modes = [
-    ...root.querySelectorAll<HTMLInputElement>('[name="recording-mode"]'),
-  ];
-  for (const input of modes)
-    input.checked = input.value === recordingDraft.mode;
-  const screen = root.querySelector<HTMLSelectElement>("[data-screen]")!;
-  const regionMode = root.querySelector<HTMLSelectElement>("[data-region]")!;
-  const pick = root.querySelector<HTMLButtonElement>("[data-pick]")!;
-  const regionSize = root.querySelector<HTMLElement>("[data-region-size]")!;
-  let region: { x: number; y: number; width: number; height: number } | null = null;
-  let unlistenRegion: (() => void) | undefined;
-  const audio = root.querySelector<HTMLSelectElement>("[data-audio]")!;
-  const start = root.querySelector<HTMLButtonElement>("[data-start]")!;
-  const stop = root.querySelector<HTMLButtonElement>("[data-stop]")!;
-  const pause = root.querySelector<HTMLButtonElement>("[data-pause]")!;
-  const save = root.querySelector<HTMLButtonElement>("[data-save]")!;
-  const refresh = root.querySelector<HTMLButtonElement>("[data-refresh]")!;
-  const message = root.querySelector<HTMLElement>(".recording-status")!;
-  const clock = root.querySelector<HTMLOutputElement>(".recording-clock")!;
-  const recovery = root.querySelector<HTMLDetailsElement>(
-    ".recording-recovery",
-  )!;
-  const inputHint = root.querySelector<HTMLElement>(".recording-input-hint")!;
-  const stateLabel = root.querySelector<HTMLElement>("[data-state]")!;
+  const $ = <T extends HTMLElement = HTMLElement>(sel: string) => root.querySelector<T>(sel)!;
+  const modeButtons = [...root.querySelectorAll<HTMLButtonElement>("[data-mode]")];
+  const areaButtons = [...root.querySelectorAll<HTMLButtonElement>("[data-area]")];
+  const screen = $<HTMLSelectElement>("[data-screen]");
+  const audio = $<HTMLSelectElement>("[data-audio]");
+  const pick = $<HTMLButtonElement>("[data-pick]");
+  const regionSize = $("[data-region-size]");
+  const start = $<HTMLButtonElement>("[data-start]");
+  const stop = $<HTMLButtonElement>("[data-stop]");
+  const pause = $<HTMLButtonElement>("[data-pause]");
+  const save = $<HTMLButtonElement>("[data-save]");
+  const del = $<HTMLButtonElement>("[data-delete]");
+  const refresh = $<HTMLButtonElement>("[data-refresh]");
+  const retry = $<HTMLButtonElement>("[data-retry]");
+  const recheck = $<HTMLButtonElement>("[data-recheck]");
+  const message = $(".recording-status");
+  const clock = $<HTMLOutputElement>(".recording-clock");
+  const inputHint = $(".recording-input-hint");
+  const stateLabel = $("[data-state]");
+  let region: Rect | null = null;
+  let choice: Choice = { mode: "video", monitor: "", audio: "", area: "full" };
   let disposed = false,
     loadingSources = false,
     statusReady = false,
-    polling = false;
-  let operation: Operation = null,
+    polling = false,
+    lastFailed: "start" | "other" = "other";
+  let operation: Operation | null = null,
     sources: Sources | null = null,
-    feedback: Feedback | null = null;
+    feedback: Feedback | null = null,
+    actionError: string | null = null;
   let status: Status = {
     recording: false,
     paused: false,
@@ -116,102 +230,162 @@ export function mountRecording(container: HTMLElement): () => void {
     elapsedSeconds: 0,
     error: null,
   };
-  let previousNativeError: string | null = null;
   const native = isTauri();
-  const mode = () => modes.find((input) => input.checked)!.value;
   const say = (text: string, tone: Feedback["tone"] = "neutral") => {
     feedback = { text, tone };
   };
+  const fail = (e: unknown, kind: "start" | "other" = "other") => {
+    actionError = String(e);
+    lastFailed = kind;
+  };
+
+  function readChoice() {
+    choice = { mode: choice.mode, monitor: screen.value, audio: audio.value, area: choice.area, region };
+  }
+  function fillSources() {
+    if (!sources) return;
+    screen.replaceChildren(
+      ...sources.monitors.map(
+        (m) => new Option(`${m.name} · ${m.width} × ${m.height}`, String(m.id)),
+      ),
+    );
+    if (!sources.monitors.length) screen.add(new Option(t("rec.noScreens"), ""));
+    audio.replaceChildren(
+      ...(choice.mode === "video"
+        ? [new Option(t("rec.noAudio"), "")]
+        : sources.audioDevices.length ? [] : [new Option(t("rec.noAudioInputs"), "")]),
+      ...sources.audioDevices.map((d) => new Option(d, d)),
+    );
+    screen.value = choice.monitor;
+    audio.value = choice.audio;
+  }
+  function applyChoice(next: Choice) {
+    choice = next;
+    fillSources();
+    region = choice.area === "selected" ? (choice.region ?? null) : null;
+    storeChoice(choice);
+  }
 
   function render() {
     if (disposed) return;
     const pending = !!status.pendingPath;
-    const locked = !!operation || status.recording || pending;
-    const audioOnly = mode() === "audio";
-    root.dataset.mode = mode();
-    root.dataset.state =
-      operation ??
-      (status.recording ? "recording" : pending ? "pending" : "idle");
-    root.setAttribute("aria-busy", String(!!operation || loadingSources));
-    for (const input of modes) input.disabled = locked;
-    screen.disabled = audio.disabled =
-      locked || loadingSources || !sources?.available;
-    root.querySelector<HTMLElement>("[data-screen-label]")!.hidden = audioOnly;
-    root.querySelector<HTMLElement>("[data-region-label]")!.hidden = audioOnly;
-    regionMode.disabled = locked || loadingSources || !sources?.available;
-    pick.hidden = regionMode.value !== "selected";
-    pick.disabled = regionMode.disabled;
-    regionSize.textContent = region ? `${Math.round(region.width)} × ${Math.round(region.height)}` : "";
-    start.hidden = status.recording || pending;
+    const activeOperation = operation ?? status.transition;
+    const starting = activeOperation === "starting";
+    const busy = !!activeOperation;
+    const locked = busy || status.recording || pending;
+    const audioOnly = choice.mode === "audio";
+    const unavailable = !!sources && !sources.available;
+    const monitor = sources?.monitors.find((item) => String(item.id) === screen.value);
+    const size = region && monitor ? regionPixelSize(region, monitor.scaleFactor ?? 1, monitor) : null;
+    root.dataset.mode = choice.mode;
+    root.dataset.state = activeOperation ?? (status.recording ? "recording" : pending ? "pending" : "idle");
+    root.setAttribute("aria-busy", String(busy || loadingSources));
+    for (const b of modeButtons) {
+      b.setAttribute("aria-pressed", String(b.dataset.mode === choice.mode));
+      b.disabled = locked || loadingSources;
+    }
+    for (const b of areaButtons) {
+      b.setAttribute("aria-pressed", String(b.dataset.area === choice.area));
+      b.disabled = locked || loadingSources || !sources?.available || !monitor;
+    }
+    screen.disabled = locked || loadingSources || !sources?.available || !monitor;
+    audio.disabled = locked || loadingSources || !sources?.available || !sources.audioDevices.length;
+    $("[data-screen-label]").hidden = audioOnly;
+    $("[data-region-label]").hidden = audioOnly;
+    $("[data-region-tools]").hidden = choice.area !== "selected";
+    pick.disabled = locked || loadingSources || !sources?.available || !monitor;
+    pick.textContent = operation === "picking" ? t("rec.pickingArea") : size ? t("rec.changeArea") : t("rec.pickArea");
+    regionSize.textContent = size ? `${size.width} × ${size.height} px` : "";
+    const needArea = !audioOnly && choice.area === "selected" && !size;
+    const missingAudio = audioOnly && !audio.value;
     start.disabled =
-      !!operation ||
+      locked ||
       loadingSources ||
       !statusReady ||
       !sources?.available ||
-      (audioOnly ? !audio.value : !screen.value || (regionMode.value === "selected" && !region));
-    stop.hidden = !status.recording;
-    stop.disabled = !!operation;
-    pause.hidden = !status.recording;
-    pause.disabled = !!operation;
-    pause.textContent = operation === "pausing" ? t("rec.pausing") : operation === "resuming" ? t("rec.resuming") : status.paused ? t("rec.resume") : t("rec.pause");
-    save.hidden = !pending;
+      (audioOnly ? missingAudio : !screen.value || needArea);
+    start.classList.toggle("is-starting", starting);
+    $("[data-start-label]").textContent = starting ? t("rec.starting") : t("rec.start");
+    $("[data-controls]").hidden = pending || status.recording;
+    $("[data-live]").hidden = !status.recording;
+    stop.disabled = busy;
+    pause.disabled = busy;
+    pause.textContent =
+      activeOperation === "pausing"
+        ? t("rec.pausing")
+        : activeOperation === "resuming"
+          ? t("rec.resuming")
+          : status.paused
+            ? t("rec.resume")
+            : t("rec.pause");
+    $("[data-stop-label]").textContent = activeOperation === "stopping" ? t("rec.stopping") : t("rec.stop");
+    $("[data-pending]").hidden = !pending;
+    $("[data-pending-name]").textContent =
+      status.pendingName ?? status.pendingPath?.split(/[\\/]/).pop() ?? "";
+    $("[data-pending-meta]").textContent = pendingMeta(status);
     save.disabled = !!operation;
-    refresh.disabled =
-      !native || !!operation || loadingSources || status.recording;
-    root.querySelector("[data-start-label]")!.textContent =
-      operation === "starting" ? t("rec.starting") : t("rec.start");
-    root.querySelector("[data-stop-label]")!.textContent =
-      operation === "stopping" ? t("rec.stopping") : t("rec.stop");
-    root.querySelector("[data-save-label]")!.textContent =
+    del.disabled = !!operation;
+    $("[data-save-label]").textContent =
       operation === "saving" ? t("rec.savingFile") : t("rec.saveFile");
-    root.querySelector("[data-refresh-label]")!.textContent = loadingSources
-      ? t("rec.refreshing")
-      : t("rec.refresh");
-    stateLabel.textContent =
-      operation === "starting"
-        ? t("rec.state.starting")
-        : operation === "stopping"
-          ? t("rec.state.stopping")
-          : operation === "saving"
-            ? t("rec.state.saving")
-            : status.recording
-              ? status.paused ? t("rec.state.paused") : t("rec.state.recording")
-              : pending
-                ? t("rec.state.pending")
-                : !native
-                  ? t("rec.state.desktopOnly")
-                  : !statusReady || loadingSources
-                    ? t("rec.state.preparing")
-                    : !sources?.available
-                      ? t("rec.state.unavailable")
-                      : t("rec.state.ready");
+    $("[data-delete-label]").textContent =
+      operation === "deleting" ? t("rec.deleting") : t("rec.delete");
+    refresh.disabled = !native || locked || loadingSources;
+    $("[data-refresh-label]").textContent = loadingSources ? t("rec.refreshing") : t("rec.refresh");
+    const operationLabels = {
+      starting: "rec.state.starting",
+      stopping: "rec.state.stopping",
+      pausing: "rec.pausing",
+      resuming: "rec.resuming",
+      saving: "rec.state.saving",
+      deleting: "rec.deleting",
+      picking: "rec.pickingArea",
+    } as const;
+    if (activeOperation) stateLabel.textContent = t(operationLabels[activeOperation]);
+    else if (status.recording) stateLabel.textContent = t(status.paused ? "rec.state.paused" : "rec.state.recording");
+    else if (pending) stateLabel.textContent = t("rec.pendingTitle");
+    else if (!native) stateLabel.textContent = t("rec.state.desktopOnly");
+    else if (!statusReady || loadingSources) stateLabel.textContent = t("rec.state.preparing");
+    else if (unavailable) stateLabel.textContent = t("rec.state.unavailable");
+    else stateLabel.textContent = t("rec.state.ready");
     clock.textContent = elapsedLabel(status.elapsedSeconds);
-    clock.hidden =
-      pending || operation === "saving" || operation === "starting";
+    clock.hidden = !status.recording;
+    // Errors persist until the next action; unavailable sources get their own help box.
+    const shownError = actionError ?? status.error;
+    const ffmpegMissing = unavailable && /ffmpeg/i.test(sources?.message ?? "");
+    $("[data-error]").hidden = !shownError;
+    $("[data-error-title]").textContent = t("rec.errorTitle");
+    $("[data-error-text]").textContent = shownError ?? "";
+    retry.disabled = busy || loadingSources;
+    $("[data-ffmpeg]").hidden = !unavailable || pending || status.recording;
+    $("[data-ffmpeg-title]").textContent = ffmpegMissing
+      ? t("rec.ffmpegTitle")
+      : t("rec.sourcesTitle");
+    $("[data-ffmpeg-body]").textContent = ffmpegMissing
+      ? t("rec.ffmpegBody")
+      : (sources?.message ?? "");
+    $("[data-ffmpeg-commands]").hidden = !ffmpegMissing;
+    recheck.disabled = loadingSources;
+    recheck.textContent = loadingSources ? t("rec.rechecking") : t("rec.recheck");
     const noInputs = !!sources && !sources.audioDevices.length;
     inputHint.textContent = loadingSources
       ? t("rec.hint.checking")
-      : audioOnly && !audio.value
-        ? noInputs
-          ? t("rec.hint.noInputs")
-          : t("rec.hint.pickInput")
-        : !audio.value
-          ? t("rec.hint.silent")
-          : status.recording
-            ? t("rec.hint.recordingInput")
+      : needArea
+        ? t("rec.hint.pickArea")
+        : sources?.audioMessage
+          ? t("rec.hint.audioRefresh", { error: sources.audioMessage })
+          : audioOnly && !audio.value
+          ? noInputs
+            ? t("rec.hint.noInputs")
+            : t("rec.hint.pickInput")
+          : !audioOnly && !audio.value
+            ? t("rec.hint.silent")
             : "";
-    inputHint.hidden = !inputHint.textContent;
-    audio.setAttribute(
-      "aria-invalid",
-      String(audioOnly && !audio.value && !loadingSources),
-    );
-    root.querySelector<HTMLDetailsElement>(".recording-help")!.hidden =
-      !!sources && !sources.audioDevices.length;
+    inputHint.hidden = !inputHint.textContent || unavailable;
+    audio.setAttribute("aria-invalid", String(missingAudio && !loadingSources));
+    $(".recording-help").hidden = !!sources && !sources.audioDevices.length;
     message.textContent = feedback?.text ?? "";
     message.dataset.tone = feedback?.tone ?? "neutral";
     message.hidden = !feedback?.text;
-    recovery.hidden = !pending;
-    recovery.querySelector("code")!.textContent = status.pendingPath ?? "";
   }
 
   async function sync() {
@@ -220,25 +394,16 @@ export function mountRecording(container: HTMLElement): () => void {
     try {
       const next = await invoke<Status>("recording_status");
       if (disposed) return;
-      const ended = status.recording && !next.recording;
       status = next;
       statusReady = true;
       if (next.pendingPath) {
-        const recordedMode = /\.wav$/i.test(next.pendingPath)
-          ? "audio"
-          : "video";
-        for (const input of modes) input.checked = input.value === recordedMode;
-        recordingDraft.mode = recordedMode;
+        const recordedMode: Mode = /\.wav$/i.test(next.pendingPath) ? "audio" : "video";
+        if (choice.mode !== recordedMode) choice = { ...choice, mode: recordedMode };
       }
-      if (next.error && next.error !== previousNativeError)
-        say(next.error, "error");
-      else if (ended && !next.error)
-        say(t("rec.stoppedSave"), "success");
-      previousNativeError = next.error;
       render();
     } catch (e) {
       if (!disposed) {
-        say(String(e), "error");
+        fail(e);
         render();
       }
     } finally {
@@ -247,77 +412,48 @@ export function mountRecording(container: HTMLElement): () => void {
   }
 
   async function load() {
-    if (loadingSources || operation || status.recording) return;
+    if (loadingSources || operation || status.recording || status.transition) return;
     loadingSources = true;
     render();
     try {
       const next = await invoke<Sources>("recording_sources");
       if (disposed) return;
-      const previousScreen = screen.value || recordingDraft.monitor,
-        previousAudio = audio.value || recordingDraft.audio;
+      // First load restores from storage; later loads keep what is currently chosen.
+      const basis = sources ? choice : loadStoredChoice();
       sources = next;
-      screen.replaceChildren(
-        ...next.monitors.map(
-          (m, i) =>
-            new Option(
-              `${i + 1}. ${m.name} · ${m.width} × ${m.height}`,
-              String(m.id),
-            ),
-        ),
-      );
-      if (!next.monitors.length) screen.add(new Option(t("rec.noScreens"), ""));
-      audio.replaceChildren(
-        new Option(t("rec.noAudio"), ""),
-        ...next.audioDevices.map((d) => new Option(d, d)),
-      );
-      if (next.monitors.some((m) => String(m.id) === previousScreen))
-        screen.value = previousScreen;
-      if (next.audioDevices.includes(previousAudio))
-        audio.value = previousAudio;
-      recordingDraft.monitor = screen.value;
-      recordingDraft.audio = audio.value;
-      if (next.message) say(next.message, "error");
-      else if (!next.monitors.length && mode() === "video")
-        say(
-          t("rec.noScreensRefresh"),
-          "error",
-        );
-      else if (!status.error) feedback = null;
+      applyChoice(resolveChoice(basis, next));
+      if (next.available) actionError = null;
+      if (next.available && !next.monitors.length && choice.mode === "video")
+        say(t("rec.noScreensRefresh"), "error");
+      else feedback = null;
     } catch (e) {
-      if (!disposed) say(String(e), "error");
+      if (!disposed) fail(e);
     } finally {
       loadingSources = false;
       render();
     }
   }
 
-  async function action(
-    kind: Exclude<Operation, null>,
-    work: () => Promise<void>,
-  ) {
-    if (operation) return;
+  async function action(kind: Operation, work: () => Promise<void>) {
+    if (operation || status.transition) return;
     const focusWasInside = root.contains(document.activeElement);
     operation = kind;
     feedback = null;
+    actionError = null;
     render();
     try {
       await work();
     } catch (e) {
-      if (!disposed) say(String(e), "error");
+      if (!disposed) fail(e, kind === "starting" ? "start" : "other");
     } finally {
       await sync();
       operation = null;
       render();
       if (!disposed) {
-        const target = status.recording
-          ? stop
-          : status.pendingPath
-            ? save
-            : start;
+        const target = status.recording ? stop : status.pendingPath ? save : start;
         if (
           focusWasInside &&
-          (root.contains(document.activeElement) ||
-            document.activeElement === document.body) &&
+          (root.contains(document.activeElement) || document.activeElement === document.body) &&
           !target.disabled
         )
           target.focus({ preventScroll: true });
@@ -327,12 +463,14 @@ export function mountRecording(container: HTMLElement): () => void {
 
   start.onclick = () =>
     void action("starting", async () => {
+      readChoice();
+      storeChoice(choice);
       await invoke("start_recording", {
         options: {
-          mode: mode(),
+          mode: choice.mode,
           monitorId: screen.value ? Number(screen.value) : null,
           audioDevice: audio.value || null,
-          region: mode() === "video" && regionMode.value === "selected" ? region : null,
+          region: choice.mode === "video" && choice.area === "selected" ? region : null,
         },
       });
       if (!disposed) say(t("rec.started"));
@@ -342,54 +480,104 @@ export function mountRecording(container: HTMLElement): () => void {
       await invoke("stop_recording");
       if (!disposed) say(t("rec.stoppedSave"), "success");
     });
-  pause.onclick = () => void action(status.paused ? "resuming" : "pausing", async () => {
-    await invoke(status.paused ? "resume_recording" : "pause_recording");
-  });
+  pause.onclick = () =>
+    void action(status.paused ? "resuming" : "pausing", async () => {
+      await invoke(status.paused ? "resume_recording" : "pause_recording");
+    });
   save.onclick = () =>
     void action("saving", async () => {
       const path = await invoke<string | null>("save_recording");
       if (!disposed)
         say(
-          path
-            ? t("rec.savedTo", { path })
-            : t("rec.saveCancelled"),
+          path ? t("rec.savedTo", { path }) : t("rec.saveCancelled"),
           path ? "success" : "neutral",
         );
     });
+  del.onclick = () => {
+    if (!confirm(t("rec.deleteConfirm"))) return;
+    void action("deleting", async () => {
+      await invoke("discard_recording");
+      if (!disposed) say(t("rec.deleted"), "success");
+    });
+  };
   refresh.onclick = () => void load();
-  for (const input of modes)
-    input.onchange = () => {
-      recordingDraft.mode = mode();
+  recheck.onclick = () => void load();
+  retry.onclick = () => {
+    const again = lastFailed === "start" && !!actionError;
+    actionError = null;
+    render();
+    if (again && !start.disabled) start.click();
+    else void load();
+  };
+  for (const b of modeButtons)
+    b.onclick = () => {
+      if (b.disabled || choice.mode === b.dataset.mode) return;
       feedback = null;
+      readChoice();
+      choice = { ...choice, mode: b.dataset.mode as Mode };
+      if (sources) applyChoice(resolveChoice(choice, sources));
+      else storeChoice(choice);
       render();
     };
+  for (const b of areaButtons)
+    b.onclick = () => {
+      if (b.disabled || choice.area === b.dataset.area) return;
+      region = null;
+      choice = { ...choice, area: b.dataset.area as Area, region: null };
+      storeChoice(choice);
+      render();
+      if (choice.area === "selected") pick.click();
+    };
   audio.onchange = () => {
-    recordingDraft.monitor = screen.value;
-    recordingDraft.audio = audio.value;
+    readChoice();
+    storeChoice(choice);
     render();
   };
-  screen.onchange = () => { region = null; recordingDraft.monitor = screen.value; render(); };
-  regionMode.onchange = () => { region = null; render(); if (regionMode.value === "selected") pick.click(); };
-  pick.onclick = () => { void invoke("open_recording_region", { monitorId: Number(screen.value) }).catch((error) => { say(String(error), "error"); render(); }); };
+  screen.onchange = () => {
+    region = null;
+    readChoice();
+    storeChoice(choice);
+    render();
+  };
+  pick.onclick = async () => {
+    if (pick.disabled || !screen.value) return;
+    operation = "picking";
+    actionError = null;
+    feedback = null;
+    render();
+    let picked = false;
+    try {
+      const selected = await invoke<Rect | null>("open_recording_region", {
+        monitorId: Number(screen.value),
+      });
+      if (selected && !disposed) {
+        region = selected;
+        readChoice();
+        storeChoice(choice);
+        picked = true;
+      }
+    } catch (error) {
+      if (!disposed) fail(error);
+    } finally {
+      operation = null;
+      render();
+      if (!disposed && (document.activeElement === document.body || root.contains(document.activeElement))) {
+        (picked && !start.disabled ? start : pick).focus({ preventScroll: true });
+      }
+    }
+  };
   let timer: ReturnType<typeof setInterval> | undefined;
   if (native) {
-    void listen<[number, typeof region]>("recording-region", (event) => {
-      if (event.payload[0] === Number(screen.value)) region = event.payload[1];
-      render();
-    }).then((unlisten) => { if (disposed) unlisten(); else unlistenRegion = unlisten; }).catch((error) => { say(String(error), "error"); render(); });
     void sync();
     void load();
-    timer = setInterval(() => {
-      if (!operation) void sync();
-    }, 1000);
+    timer = setInterval(() => void sync(), 1000);
   } else {
     screen.replaceChildren(new Option(t("rec.screenDesktopOnly"), ""));
     say(t("rec.desktopOnlyNote"));
-    render();
   }
+  render();
   return () => {
     disposed = true;
-    unlistenRegion?.();
     if (timer) clearInterval(timer);
   };
 }

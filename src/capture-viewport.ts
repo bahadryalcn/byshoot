@@ -28,12 +28,15 @@ export async function waitForCaptureViewport(
   if (matches()) return;
   await new Promise<void>((resolve, reject) => {
     const observer = new ResizeObserver(check);
+    // Resize events and observers run with rendering, which a hidden WebView skips.
+    const poll = setInterval(check, 50);
     const timeout = setTimeout(() => {
       cleanup();
       reject(new Error(t("editor.viewportTimeout")));
     }, 1500);
     function cleanup() {
       clearTimeout(timeout);
+      clearInterval(poll);
       observer.disconnect();
       window.removeEventListener("resize", check);
     }

@@ -35,6 +35,13 @@ export const defaultSettings: Settings = {
     fullscreenUpload: [],
   },
 };
+export interface CaptureCursor {
+  /** PNG of the cursor, already scaled to capture pixels. */
+  dataUrl: string;
+  /** Top-left of the bitmap in capture-image pixels (hotspot offset applied). */
+  x: number;
+  y: number;
+}
 export interface Capture {
   id?: string;
   action?: CaptureAction;
@@ -44,6 +51,7 @@ export interface Capture {
   scaleFactor: number;
   activeMonitor?: number;
   monitors?: { x: number; y: number; width: number; height: number }[];
+  cursor?: CaptureCursor | null;
 }
 export interface HistoryEntry {
   id: string;

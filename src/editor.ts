@@ -8,6 +8,7 @@ import {
   moveRect,
   cropBounds,
   paintStroke,
+  paintCursorLayer,
   selectionHandles,
   hitHandle,
   resizeByHandle,
@@ -57,6 +58,8 @@ import {
   Upload,
   Crop,
   X,
+  MousePointerClick,
+  Settings as SettingsIcon,
   type IconNode,
 } from "lucide";
 
@@ -99,6 +102,8 @@ export async function mountEditor(
     color = "#fa5f55",
     width = 4,
     settings: Settings = defaultSettings,
+    cursorBitmap: HTMLImageElement | null = null,
+    cursorOn = false,
     busy = false,
     loading = false,
     generation = 0,
@@ -136,6 +141,7 @@ export async function mountEditor(
   const composed = document.createElement("canvas"),
     composedCtx = composed.getContext("2d")!;
   let cachedCapture: Capture | null = null,
+    cachedCursor = false,
     cachedStrokes: Stroke[] = [];
   const noteDialog = document.createElement("dialog");
   noteDialog.className = "capture-dialog";
@@ -289,6 +295,118 @@ export async function mountEditor(
   tools.append(undoButton, redoButton);
   setIcon(undoButton, Undo2);
   setIcon(redoButton, Redo2);
+  const cursorTitle = () => `${t("editor.cursorTitle")} (M)`;
+  const cursorButton = button("", cursorTitle(), () => toggleCursor());
+  setIcon(cursorButton, MousePointerClick);
+  cursorButton.hidden = true;
+  cursorButton.setAttribute("aria-pressed", "false");
+  const settingsButton = button("", t("editor.settings"), () =>
+    togglePopover(),
+  );
+  setIcon(settingsButton, SettingsIcon);
+  settingsButton.setAttribute("aria-haspopup", "true");
+  settingsButton.setAttribute("aria-expanded", "false");
+  tools.append(cursorButton, settingsButton);
+  const popover = document.createElement("div");
+  popover.className = "capture-popover";
+  popover.hidden = true;
+  popover.setAttribute("role", "group");
+  popover.setAttribute("aria-label", t("editor.settingsLabel"));
+  popover.innerHTML = `<label><input type="checkbox" data-quick="showCursor"><span data-quick-label="cursor"></span></label><label><input type="checkbox" data-quick="rememberRegion"><span data-quick-label="remember"></span></label><label><span data-quick-label="format"></span><select data-quick="format"><option value="png">PNG</option><option value="jpeg">JPEG</option></select></label>`;
+  root.append(popover);
+  const quick = (name: string) =>
+    popover.querySelector<HTMLInputElement | HTMLSelectElement>(
+      `[data-quick="${name}"]`,
+    )!;
+  const quickControls = () =>
+    popover.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+      "input,select",
+    );
+  const syncQuick = () => {
+    (quick("showCursor") as HTMLInputElement).checked = settings.showCursor;
+    (quick("rememberRegion") as HTMLInputElement).checked =
+      settings.rememberRegion;
+    (quick("format") as HTMLSelectElement).value = settings.format;
+  };
+  const labelQuick = () => {
+    const set = (k: string, text: string) =>
+      (popover.querySelector(`[data-quick-label="${k}"]`)!.textContent = text);
+    set("cursor", t("editor.quickCursor"));
+    set("remember", t("editor.quickRemember"));
+    set("format", t("editor.quickFormat"));
+  };
+  labelQuick();
+  function placePopover() {
+    if (popover.hidden) return;
+    const b = settingsButton.getBoundingClientRect(),
+      r = root.getBoundingClientRect(),
+      w = popover.offsetWidth,
+      h = popover.offsetHeight;
+    const below = b.bottom - r.top + 6;
+    const y =
+      below + h <= r.height ? below : Math.max(0, b.top - r.top - 6 - h);
+    const x = Math.min(Math.max(0, b.left - r.left), Math.max(0, r.width - w));
+    popover.style.insetInlineStart = x + "px";
+    popover.style.insetBlockStart = y + "px";
+  }
+  function togglePopover(open = popover.hidden) {
+    popover.hidden = !open;
+    settingsButton.setAttribute("aria-expanded", String(open));
+    if (open) {
+      syncQuick();
+      placePopover();
+      quick("showCursor").focus();
+    }
+  }
+  function toggleCursor() {
+    if (!capture?.cursor || busy || loading) return;
+    cursorOn = !cursorOn;
+    cursorButton.setAttribute("aria-pressed", String(cursorOn));
+    schedule();
+  }
+  popover.addEventListener("change", async (e) => {
+    const el = e.target as HTMLInputElement | HTMLSelectElement;
+    const field = el.dataset.quick as
+      | "showCursor"
+      | "rememberRegion"
+      | "format"
+      | undefined;
+    if (!field) return;
+    const value = el instanceof HTMLInputElement ? el.checked : el.value;
+    const previous = settings;
+    quickControls().forEach((c) => (c.disabled = true));
+    try {
+      // Merge into the freshest saved settings so other windows' edits survive.
+      const current = await api.getSettings();
+      await api.saveSettings({ ...current, [field]: value } as Settings);
+      settings = { ...previous, [field]: value } as Settings;
+      show(t("editor.settingsSaved"));
+    } catch (error) {
+      settings = previous;
+      show(
+        t("editor.settingsFailed", {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+        { error: true },
+      );
+    } finally {
+      syncQuick();
+      quickControls().forEach((c) => (c.disabled = busy || loading));
+    }
+  });
+  root.addEventListener(
+    "pointerdown",
+    (e) => {
+      const target = e.target as Node;
+      if (
+        !popover.hidden &&
+        !popover.contains(target) &&
+        !settingsButton.contains(target)
+      )
+        togglePopover(false);
+    },
+    { capture: true },
+  );
   const copyButton = button(
       t("editor.copy"),
       t("editor.copyTitle"),
@@ -415,14 +533,18 @@ export async function mountEditor(
     const view = viewStrokes();
     if (
       cachedCapture === capture &&
+      cachedCursor === cursorOn &&
       cachedStrokes.length === view.length &&
       cachedStrokes.every((s, i) => s === view[i])
     )
       return;
     composedCtx.clearRect(0, 0, composed.width, composed.height);
     composedCtx.drawImage(image, 0, 0, composed.width, composed.height);
+    // Above the screenshot, below annotations; exports reuse this canvas.
+    paintCursorLayer(composedCtx, cursorBitmap, capture.cursor, cursorOn);
     view.forEach((s) => paintStroke(composedCtx, s));
     cachedCapture = capture;
+    cachedCursor = cursorOn;
     cachedStrokes = [...view];
   }
   function setLocked() {
@@ -432,6 +554,7 @@ export async function mountEditor(
     actions
       .querySelectorAll<HTMLButtonElement>("button")
       .forEach((el) => (el.disabled = busy || loading));
+    quickControls().forEach((c) => (c.disabled = busy || loading));
     undoButton.disabled = busy || loading || !hist.canUndo;
     redoButton.disabled = busy || loading || !hist.canRedo;
   }
@@ -539,12 +662,15 @@ export async function mountEditor(
     displayCtx.drawImage(frameCanvas, 0, 0);
     guide.hidden = !!selection;
     tools.hidden = actions.hidden = dimensions.hidden = !selection;
+    cursorButton.hidden = !capture.cursor;
+    if (!selection && !popover.hidden) togglePopover(false);
     if (!selection) layoutGuide();
     dock.hidden =
       !selection ||
       !!(drag && drag.kind !== "draw" && drag.kind !== "annotation");
     setLocked();
     if (selection) layoutPanels();
+    placePopover();
     layoutOverlays();
   }
   function schedule() {
@@ -704,9 +830,11 @@ export async function mountEditor(
     if (dialog.open) dialog.close("cancel");
     dock.hidden = true;
     dimensions.hidden = true;
+    togglePopover(false);
     if (nativeClose) await api.close(id);
     if (token !== generation) return;
     capture = null;
+    cursorBitmap = null;
     cachedCapture = null;
     cachedStrokes = [];
     image.src = "";
@@ -854,7 +982,8 @@ export async function mountEditor(
     const mod = e.ctrlKey || e.metaKey;
     if (e.key === "Escape") {
       e.preventDefault();
-      if (selected && !drag) {
+      if (!popover.hidden) togglePopover(false);
+      else if (selected && !drag) {
         selected = null;
         schedule();
       } else void close();
@@ -878,6 +1007,9 @@ export async function mountEditor(
     } else if (mod && ["s", "c"].includes(e.key.toLowerCase())) {
       e.preventDefault();
       void execute(e.key.toLowerCase() === "s" ? "save" : "copy");
+    } else if (!mod && e.code === "KeyM") {
+      e.preventDefault();
+      toggleCursor();
     } else if (!mod) {
       const entry = toolByCode(e.code);
       if (entry) {
@@ -920,6 +1052,10 @@ export async function mountEditor(
     setTitle(widthInput, t("editor.width"));
     setTitle(undoButton, t("editor.undo"));
     setTitle(redoButton, t("editor.redo"));
+    setTitle(cursorButton, cursorTitle());
+    setTitle(settingsButton, t("editor.settings"));
+    popover.setAttribute("aria-label", t("editor.settingsLabel"));
+    labelQuick();
     const setAction = (b: HTMLButtonElement, text: string, title: string) => {
       setTitle(b, title);
       const span = b.querySelector("span");
@@ -966,17 +1102,19 @@ export async function mountEditor(
       const next = demo ? demoCapture() : await api.getCapture();
       pendingId = next.id;
       action = next.action ?? action ?? "region";
-      const img = new Image();
-      img.src = next.dataUrl;
-      // A hidden WebView can stall decoding; never wait forever, or the
-      // pending capture would swallow every later shortcut press.
-      await Promise.race([
-        img.decode(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(t("editor.viewportTimeout"))), 3000),
-        ),
-      ]);
+      // The overlay is hidden while loading; see loadImage for why decode() is avoided.
+      const img = await loadImage(next.dataUrl, 3000);
       if (token !== generation) return;
+      let nextCursor: HTMLImageElement | null = null;
+      if (next.cursor?.dataUrl) {
+        try {
+          nextCursor = await loadImage(next.cursor.dataUrl, 1000);
+        } catch {
+          nextCursor = null;
+          next.cursor = null;
+        }
+        if (token !== generation) return;
+      }
       if (native) {
         await waitForCaptureViewport(next, root);
         if (token !== generation) return;
@@ -985,6 +1123,7 @@ export async function mountEditor(
         canvas.style.blockSize = viewport.height + "px";
       }
       capture = next;
+      cursorBitmap = nextCursor;
       guidePointer = undefined;
       image = img;
       toast.hidden = true;
@@ -1006,6 +1145,10 @@ export async function mountEditor(
       // Settings may have changed since mount; keep labels in the saved language.
       setLanguage(settings.language);
       applyLabels();
+      cursorOn = !!next.cursor && settings.showCursor;
+      cursorButton.setAttribute("aria-pressed", String(cursorOn));
+      cursorButton.hidden = !next.cursor;
+      togglePopover(false);
       if (settings.rememberRegion) {
         try {
           const r = JSON.parse(
@@ -1065,6 +1208,31 @@ export async function mountEditor(
   });
   await load();
   void loading;
+}
+
+/**
+ * Load a data URL image without HTMLImageElement.decode(): Chromium may defer
+ * decode() until a hidden WebView becomes visible, and the capture overlay
+ * stays hidden until its image is ready. A stalled load would keep the capture
+ * pending, which makes the next shortcut presses do nothing, so it is bounded.
+ */
+function loadImage(src: string, timeoutMs: number): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const timer = setTimeout(() => {
+      img.onload = img.onerror = null;
+      reject(new Error(t("editor.viewportTimeout")));
+    }, timeoutMs);
+    img.onload = () => {
+      clearTimeout(timer);
+      resolve(img);
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error(t("editor.viewportTimeout")));
+    };
+    img.src = src;
+  });
 }
 
 function demoCapture(): Capture {

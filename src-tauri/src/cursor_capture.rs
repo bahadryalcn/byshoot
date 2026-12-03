@@ -21,7 +21,88 @@ pub fn snapshot() -> Result<Option<CursorFrame>, String> {
     }
 }
 
+/// Cursor bitmap scaled to the screenshot's pixel grid plus its top-left corner
+/// (already offset by the hotspot). Shared by `draw_on` and `to_layer` so the
+/// baked and the separate-layer placements can never drift apart.
+struct Placement {
+    image: RgbaImage,
+    ratio: f64,
+    left: i64,
+    top: i64,
+}
+
+fn place(
+    frame: &CursorFrame,
+    origin_x: f64,
+    origin_y: f64,
+    coordinate_scale: f64,
+) -> Option<Placement> {
+    let ratio = coordinate_scale / frame.coordinate_scale;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    let width = (frame.image.width() as f64 * ratio).round().max(1.0) as u32;
+    let height = (frame.image.height() as f64 * ratio).round().max(1.0) as u32;
+    let image = image::imageops::resize(&frame.image, width, height, FilterType::Nearest);
+    let left = ((frame.x as f64 - origin_x) * coordinate_scale).round() as i64;
+    let top = ((frame.y as f64 - origin_y) * coordinate_scale).round() as i64;
+    Some(Placement {
+        image,
+        ratio,
+        left,
+        top,
+    })
+}
+
+/// Cursor as a standalone transparent layer in screenshot pixel coordinates.
+/// The layer is only ever composited over `background` (the screenshot it was
+/// captured with), so XOR-inverted pixels such as the text I-beam are stored as
+/// the inverse of the background there; the result matches `draw_on` exactly.
+pub struct CursorLayer {
+    pub image: RgbaImage,
+    pub x: i64,
+    pub y: i64,
+}
+
+pub fn to_layer(
+    frame: &CursorFrame,
+    background: &RgbaImage,
+    origin_x: f64,
+    origin_y: f64,
+    coordinate_scale: f64,
+) -> Option<CursorLayer> {
+    let Placement {
+        mut image,
+        ratio,
+        left,
+        top,
+    } = place(frame, origin_x, origin_y, coordinate_scale)?;
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        let source_x = ((x as f64 / ratio).floor() as u32).min(frame.image.width() - 1);
+        let source_y = ((y as f64 / ratio).floor() as u32).min(frame.image.height() - 1);
+        if frame.inverted[(source_y * frame.image.width() + source_x) as usize] {
+            let (bx, by) = (left + x as i64, top + y as i64);
+            *pixel = if bx >= 0
+                && by >= 0
+                && bx < background.width() as i64
+                && by < background.height() as i64
+            {
+                let under = background.get_pixel(bx as u32, by as u32);
+                Rgba([255 - under[0], 255 - under[1], 255 - under[2], 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            };
+        }
+    }
+    Some(CursorLayer {
+        image,
+        x: left,
+        y: top,
+    })
+}
+
 /// Composite in the screenshot's coordinate space, clipping at every desktop edge.
+#[allow(dead_code)]
 pub fn draw_on(
     frame: &CursorFrame,
     target: &mut RgbaImage,
@@ -29,15 +110,15 @@ pub fn draw_on(
     origin_y: f64,
     coordinate_scale: f64,
 ) {
-    let ratio = coordinate_scale / frame.coordinate_scale;
-    if !ratio.is_finite() || ratio <= 0.0 {
+    let Some(Placement {
+        image,
+        ratio,
+        left,
+        top,
+    }) = place(frame, origin_x, origin_y, coordinate_scale)
+    else {
         return;
-    }
-    let width = (frame.image.width() as f64 * ratio).round().max(1.0) as u32;
-    let height = (frame.image.height() as f64 * ratio).round().max(1.0) as u32;
-    let image = image::imageops::resize(&frame.image, width, height, FilterType::Nearest);
-    let left = ((frame.x as f64 - origin_x) * coordinate_scale).round() as i64;
-    let top = ((frame.y as f64 - origin_y) * coordinate_scale).round() as i64;
+    };
     for (x, y, pixel) in image.enumerate_pixels() {
         let (tx, ty) = (left + x as i64, top + y as i64);
         if tx < 0 || ty < 0 || tx >= target.width() as i64 || ty >= target.height() as i64 {
@@ -400,5 +481,38 @@ mod tests {
         assert_eq!(*target.get_pixel(4, 2), Rgba([255, 0, 0, 255]));
         assert_eq!(*target.get_pixel(5, 3), Rgba([255, 0, 0, 255]));
         assert_eq!(*target.get_pixel(3, 2), Rgba([0, 0, 0, 0]));
+    }
+    #[test]
+    fn layer_matches_baked_placement() {
+        let frame = CursorFrame {
+            image: RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 255])),
+            x: 3,
+            y: 2,
+            coordinate_scale: 1.0,
+            inverted: vec![false, false, false, true],
+        };
+        // A coloured, non-uniform background: inverted (XOR) cursor pixels must
+        // come out as the inverse of what is underneath, exactly like draw_on.
+        let background = RgbaImage::from_fn(12, 12, |x, y| {
+            Rgba([(x * 20) as u8, (y * 15) as u8, 200, 255])
+        });
+        let layer = to_layer(&frame, &background, 1.0, 1.0, 1.5).expect("layer");
+        assert_eq!((layer.x, layer.y), (3, 2));
+        assert_eq!(layer.image.dimensions(), (3, 3));
+        let mut baked = background.clone();
+        draw_on(&frame, &mut baked, 1.0, 1.0, 1.5);
+        let mut composed = background.clone();
+        image::imageops::overlay(&mut composed, &layer.image, layer.x, layer.y);
+        assert_eq!(
+            baked, composed,
+            "layer over the screenshot must equal the baked cursor"
+        );
+        assert_eq!(*composed.get_pixel(3, 2), Rgba([255, 0, 0, 255]));
+        let under = background.get_pixel(5, 4);
+        assert_eq!(
+            *composed.get_pixel(5, 4),
+            Rgba([255 - under[0], 255 - under[1], 255 - under[2], 255]),
+            "inverted pixel"
+        );
     }
 }

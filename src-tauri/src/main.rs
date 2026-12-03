@@ -90,6 +90,32 @@ struct Capture {
     scale_factor: f64,
     monitors: Vec<desktop_capture::DesktopRect>,
     active_monitor: Option<usize>,
+    cursor: Option<CaptureCursor>,
+}
+/// System cursor snapshot, kept apart from the screenshot so the editor can toggle it.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureCursor {
+    data_url: String,
+    x: i64,
+    y: i64,
+}
+fn cursor_json(layer: &cursor_capture::CursorLayer) -> Option<CaptureCursor> {
+    use image::ImageEncoder;
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(
+            layer.image.as_raw(),
+            layer.image.width(),
+            layer.image.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    Some(CaptureCursor {
+        data_url: format!("data:image/png;base64,{}", STANDARD.encode(bytes)),
+        x: layer.x,
+        y: layer.y,
+    })
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,6 +130,8 @@ struct AppState {
     capture: Mutex<Option<Capture>>,
     history: Mutex<Vec<HistoryEntry>>,
     busy: AtomicBool,
+    overlay_setup: tokio::sync::Mutex<()>,
+    recording_region: Mutex<Option<recording::Region>>,
     capture_generation: AtomicU64,
     settings_busy: Mutex<()>,
     shortcut_error: Mutex<Option<String>>,
@@ -218,9 +246,6 @@ fn validate(s: &Settings) -> Result<Vec<(Shortcut, String)>> {
         || !(1..=100).contains(&s.jpeg_quality)
     {
         return Err("Dil, biçim veya JPEG kalitesi geçersiz".into());
-    }
-    if s.show_cursor && !cfg!(windows) {
-        return Err("Bu sürümde imleç yakalama desteklenmiyor; seçeneği kapatın".into());
     }
     if !["lightshot", "custom"].contains(&s.upload_provider.as_str()) {
         return Err("Yükleme sağlayıcısı geçersiz".into());
@@ -444,6 +469,7 @@ async fn start_capture(app: tauri::AppHandle, action: String) -> Result<()> {
         return Err("Yakalama işlevi geçersiz".into());
     }
     let state = app.state::<AppState>();
+    let overlay_setup = state.overlay_setup.lock().await;
     let overlay_visible = app
         .get_webview_window("capture")
         .and_then(|w| w.is_visible().ok())
@@ -484,6 +510,7 @@ async fn start_capture(app: tauri::AppHandle, action: String) -> Result<()> {
         }
         state.capture_generation.load(Ordering::SeqCst)
     };
+    drop(overlay_setup);
     *state.previous_foreground.lock().unwrap() = foreign_foreground_window();
     let main_was_visible = app
         .get_webview_window("main")
@@ -515,14 +542,16 @@ async fn capture_inner(app: &tauri::AppHandle, action: &str, generation: u64) ->
     if overlay.is_visible().map_err(error)? {
         return Err("Önce mevcut yakalamayı bitirin".into());
     }
-    if app.state::<AppState>().settings.lock().unwrap().show_cursor && !cfg!(windows) {
-        return Err("İmleç yakalama desteklenmiyor".into());
+    if let Some(picker) = app.get_webview_window("region") {
+        if picker.is_visible().map_err(error)? {
+            picker.hide().map_err(error)?;
+            picker.destroy().map_err(error)?;
+            // Give the desktop compositor time to drop the selection overlay.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
-    let cursor_frame = if app.state::<AppState>().settings.lock().unwrap().show_cursor {
-        cursor_capture::snapshot()?
-    } else {
-        None
-    };
+    // Always snapshot (errors mean "no cursor"); the editor decides whether to show it.
+    let cursor_frame = cursor_capture::snapshot().ok().flatten();
     if action == "region" {
         return capture_virtual_desktop(app, &overlay, cursor_frame, generation).await;
     }
@@ -571,14 +600,14 @@ async fn capture_inner(app: &tauri::AppHandle, action: &str, generation: u64) ->
         // Windows: capture with CAPTUREBLT so menus, thumbnail previews and
         // layered windows on this monitor are not dropped from the picture.
         #[cfg(target_os = "windows")]
-        let mut image = desktop_capture::capture_screen_rect(
+        let image = desktop_capture::capture_screen_rect(
             m.x().map_err(error)?,
             m.y().map_err(error)?,
             m.width().map_err(error)?,
             m.height().map_err(error)?,
         )?;
         #[cfg(not(target_os = "windows"))]
-        let mut image = m.capture_image().map_err(|e| {
+        let image = m.capture_image().map_err(|e| {
             #[cfg(target_os = "macos")]
             {
                 format!("Ekran yakalanamadı. macOS Ekran Kaydı iznini kontrol edin: {e}")
@@ -588,9 +617,12 @@ async fn capture_inner(app: &tauri::AppHandle, action: &str, generation: u64) ->
                 format!("Ekran yakalanamadı: {e}")
             }
         })?;
-        if let Some(cursor) = cursor_frame {
-            cursor_capture::draw_on(&cursor, &mut image, origin.0 as f64, origin.1 as f64, 1.0);
-        }
+        let cursor_layer = cursor_frame
+            .as_ref()
+            .and_then(|c| {
+                cursor_capture::to_layer(c, &image, origin.0 as f64, origin.1 as f64, 1.0)
+            })
+            .and_then(|layer| cursor_json(&layer));
         let (width, height) = image.dimensions();
         use image::ImageEncoder;
         let mut bytes = Vec::new();
@@ -620,6 +652,7 @@ async fn capture_inner(app: &tauri::AppHandle, action: &str, generation: u64) ->
             scale_factor: scale,
             monitors: Vec::new(),
             active_monitor: None,
+            cursor: cursor_layer,
         })
     })
     .await
@@ -671,18 +704,21 @@ async fn capture_virtual_desktop(
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
-    let frame = tauri::async_runtime::spawn_blocking(move || {
-        let mut frame = desktop_capture::capture_desktop()?;
-        if let Some(cursor) = cursor_frame {
-            cursor_capture::draw_on(
-                &cursor,
-                &mut frame.image,
-                frame.origin_x as f64,
-                frame.origin_y as f64,
-                frame.coordinate_scale,
-            );
-        }
-        Ok::<_, String>(frame)
+    let (frame, cursor_layer) = tauri::async_runtime::spawn_blocking(move || {
+        let frame = desktop_capture::capture_desktop()?;
+        let layer = cursor_frame
+            .as_ref()
+            .and_then(|c| {
+                cursor_capture::to_layer(
+                    c,
+                    &frame.image,
+                    frame.origin_x as f64,
+                    frame.origin_y as f64,
+                    frame.coordinate_scale,
+                )
+            })
+            .and_then(|layer| cursor_json(&layer));
+        Ok::<_, String>((frame, layer))
     })
     .await
     .map_err(error)??;
@@ -813,6 +849,7 @@ async fn capture_virtual_desktop(
             monitors,
             active_monitor,
             data_url: format!("data:image/png;base64,{}", STANDARD.encode(bytes)),
+            cursor: cursor_layer,
         })
     })
     .await
@@ -830,8 +867,22 @@ fn publish_capture(app: &tauri::AppHandle, capture: Capture, generation: u64) ->
     if state.capture_generation.load(Ordering::SeqCst) != generation {
         return false;
     }
+    let id = capture.id.clone();
     *current = Some(capture);
     *state.capture_pending_since.lock().unwrap() = Some(std::time::Instant::now());
+    // If the editor never presents this capture, drop it on its own instead of
+    // silently swallowing shortcut presses until the next one finds it stale.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(STALE_CAPTURE).await;
+        let state = app.state::<AppState>();
+        let still_pending = capture_matches(&state.capture.lock().unwrap(), &id)
+            && state.capture_pending_since.lock().unwrap().is_some();
+        if still_pending && close_capture_if_current(&app, &id).unwrap_or(false) {
+            let _ = app.emit("capture-error", "Yakalama penceresi zamanında açılamadı");
+            notify_localized(&app, i18n::Key::CaptureFailed);
+        }
+    });
     true
 }
 fn capture_matches(capture: &Option<Capture>, id: &str) -> bool {
@@ -1271,6 +1322,7 @@ mod tests {
             scale_factor: 1.0,
             monitors: Vec::new(),
             active_monitor: None,
+            cursor: None,
         });
         assert!(capture_matches(&capture, "current"));
         assert!(!capture_matches(&capture, "previous"));
@@ -1329,10 +1381,10 @@ mod tests {
         assert!(validate(&settings).is_ok());
     }
     #[test]
-    fn unsupported_cursor_and_bad_quality_are_rejected() {
+    fn cursor_default_is_accepted_and_bad_quality_is_rejected() {
         let mut s = Settings::default();
         s.show_cursor = true;
-        assert_eq!(validate(&s).is_ok(), cfg!(windows));
+        assert!(validate(&s).is_ok());
         s.show_cursor = false;
         s.jpeg_quality = 0;
         assert!(validate(&s).is_err());
@@ -1649,6 +1701,8 @@ fn main() {
             capture: Mutex::new(None),
             history: Mutex::new(vec![]),
             busy: AtomicBool::new(false),
+            overlay_setup: tokio::sync::Mutex::new(()),
+            recording_region: Mutex::new(None),
             capture_generation: AtomicU64::new(0),
             settings_busy: Mutex::new(()),
             shortcut_error: Mutex::new(None),
@@ -1784,7 +1838,8 @@ fn main() {
             recording::pause_recording,
             recording::resume_recording,
             recording::stop_recording,
-            recording::save_recording
+            recording::save_recording,
+            recording::discard_recording
         ])
         .build(tauri::generate_context!())
         .expect("ByShoot desktop runtime failed")

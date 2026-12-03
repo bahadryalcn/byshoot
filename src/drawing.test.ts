@@ -12,6 +12,7 @@ import {
   handleCursor,
   contrastText,
   pixelateBlock,
+  paintCursorLayer,
   type Stroke,
 } from "./drawing";
 describe("capture geometry", () => {
@@ -170,5 +171,35 @@ describe("selection handles", () => {
       width: 250,
       height: 140,
     });
+  });
+});
+
+describe("cursor layer", () => {
+  const bitmap = { width: 12, height: 20 } as unknown as CanvasImageSource & {
+    width: number;
+    height: number;
+  };
+  it("draws at the captured position when enabled", () => {
+    const drawImage = vi.fn();
+    expect(paintCursorLayer({ drawImage }, bitmap, { x: 10.4, y: -3 }, true)).toBe(
+      true,
+    );
+    expect(drawImage).toHaveBeenCalledWith(bitmap, 10, -3);
+  });
+  it("draws nothing when off, missing or empty", () => {
+    const drawImage = vi.fn();
+    const ctx = { drawImage };
+    expect(paintCursorLayer(ctx, bitmap, { x: 1, y: 1 }, false)).toBe(false);
+    expect(paintCursorLayer(ctx, null, { x: 1, y: 1 }, true)).toBe(false);
+    expect(paintCursorLayer(ctx, bitmap, null, true)).toBe(false);
+    expect(
+      paintCursorLayer(
+        ctx,
+        { width: 0, height: 0 } as unknown as typeof bitmap,
+        { x: 1, y: 1 },
+        true,
+      ),
+    ).toBe(false);
+    expect(drawImage).not.toHaveBeenCalled();
   });
 });

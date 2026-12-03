@@ -1,5 +1,116 @@
-html.region-picker-mode, body.region-picker-mode, .region-picker-mode #app { width: 100%; height: 100%; margin: 0; background: transparent !important; overflow: hidden; }
-.region-picker { position: fixed; inset: 0; cursor: crosshair; background: rgba(0, 0, 0, .3); }
-.region-picker-help { position: absolute; top: 20px; left: 50%; transform: translateX(-50%); color: white; background: #171717; border-radius: 6px; padding: 8px 12px; pointer-events: none; }
-.region-selection { position: absolute; border: 1px solid white; box-sizing: border-box; background: rgba(255, 255, 255, .12); pointer-events: none; }
-.region-selection span { position: absolute; left: 0; top: 100%; background: #171717; color: white; padding: 4px 8px; white-space: nowrap; }
+html.region-picker-mode,
+body.region-picker-mode,
+.region-picker-mode #app {
+  inline-size: 100%;
+  block-size: 100%;
+  margin: 0;
+  overflow: clip;
+  background: transparent;
+}
+
+.region-picker {
+  --picker-ink: oklch(97% 0 none);
+  --picker-panel: oklch(24% 0.02 253);
+  --picker-accent: oklch(86% 0.13 162);
+  position: fixed;
+  inset: 0;
+  overflow: clip;
+  background: oklch(10% 0 none / 0.12);
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+
+.region-picker [hidden] {
+  display: none;
+}
+
+.region-selection {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid var(--picker-accent);
+  box-shadow: 0 0 0 200vmax oklch(10% 0 none / 0.35);
+  pointer-events: none;
+}
+
+.region-picker-tools {
+  position: absolute;
+  inset-block-start: 16px;
+  inset-inline: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  inline-size: max-content;
+  max-inline-size: calc(100% - 32px);
+  margin-inline: auto;
+  padding: 10px 12px;
+  border: 1px solid oklch(100% 0 none / 0.2);
+  border-radius: 10px;
+  background: var(--picker-panel);
+  color: var(--picker-ink);
+  cursor: default;
+}
+
+.region-picker-copy strong {
+  font-size: 13px;
+}
+
+.region-picker-copy p {
+  margin: 3px 0 0;
+  color: oklch(85% 0.02 253);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.region-picker-copy .region-picker-error {
+  color: oklch(84% 0.09 25);
+}
+
+.region-picker-size {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.region-picker-actions {
+  display: flex;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+
+.region-picker-actions button {
+  min-block-size: 34px;
+  padding-inline: 12px;
+  border: 1px solid oklch(100% 0 none / 0.28);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.region-picker-actions [data-confirm] {
+  border-color: transparent;
+  background: var(--picker-accent);
+  color: var(--picker-panel);
+  font-weight: 650;
+}
+
+.region-picker-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.region-picker-actions button:focus-visible {
+  outline: 2px solid var(--picker-accent);
+  outline-offset: 3px;
+}
+
+.region-picker-actions button:active:not(:disabled) {
+  filter: brightness(0.8);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .region-picker-actions button:hover:not(:disabled) {
+    border-color: var(--picker-ink);
+  }
+}

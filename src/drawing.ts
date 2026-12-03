@@ -264,3 +264,24 @@ export function paintStroke(ctx: CanvasRenderingContext2D, s: Stroke) {
   }
   ctx.restore();
 }
+
+/** Subset of CanvasRenderingContext2D needed to place the cursor layer. */
+export interface CursorTarget {
+  drawImage(image: CanvasImageSource, x: number, y: number): void;
+}
+/**
+ * Composite the captured cursor above the screenshot and below annotations.
+ * Used for both the on-screen composition and every export, so they match.
+ * Returns whether anything was drawn.
+ */
+export function paintCursorLayer(
+  ctx: CursorTarget,
+  bitmap: (CanvasImageSource & { width: number; height: number }) | null,
+  cursor: { x: number; y: number } | null | undefined,
+  enabled: boolean,
+): boolean {
+  if (!enabled || !bitmap || !cursor || !bitmap.width || !bitmap.height)
+    return false;
+  ctx.drawImage(bitmap, Math.round(cursor.x), Math.round(cursor.y));
+  return true;
+}

@@ -24,6 +24,7 @@ struct Inner {
     pending: Option<PathBuf>,
     error: Option<String>,
     saving: bool,
+    transition: Option<Transition>,
     recovered: bool,
     /// The pending file came from a directory scan, not from our manifest.
     /// Such files are only ever copied, never deleted.
@@ -34,6 +35,14 @@ struct Recording {
     segments: Vec<PathBuf>,
     final_path: PathBuf,
     elapsed: Duration,
+}
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Transition {
+    Starting,
+    Pausing,
+    Resuming,
+    Stopping,
 }
 #[derive(Serialize, Deserialize)]
 struct SessionManifest {
@@ -56,6 +65,10 @@ impl Drop for Session {
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     recording: bool,
+    transition: Option<Transition>,
+    pending_name: Option<String>,
+    pending_bytes: Option<u64>,
+    pending_modified: Option<String>,
     paused: bool,
     pending_path: Option<String>,
     elapsed_seconds: u64,
@@ -66,6 +79,7 @@ pub struct Status {
 pub struct Sources {
     monitors: Vec<Screen>,
     audio_devices: Vec<String>,
+    audio_message: Option<String>,
     available: bool,
     message: Option<String>,
 }
@@ -75,6 +89,9 @@ pub struct Screen {
     name: String,
     width: u32,
     height: u32,
+    primary: bool,
+    #[serde(rename = "scaleFactor")]
+    scale_factor: f32,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,7 +111,32 @@ pub struct Region {
 }
 
 #[tauri::command]
-pub fn open_recording_region(app: tauri::AppHandle, monitor_id: u32) -> Result<()> {
+pub async fn open_recording_region(
+    app: tauri::AppHandle,
+    monitor_id: u32,
+) -> Result<Option<Region>> {
+    let state = app.state::<crate::AppState>();
+    let overlay_setup = state.overlay_setup.lock().await;
+    if state.busy.load(Ordering::SeqCst) || state.capture.lock().unwrap().is_some() {
+        return Err("Önce ekran görüntüsü seçimini bitirin.".into());
+    }
+    let (finished, selection) = tokio::sync::oneshot::channel();
+    // Creating a WebView from a synchronous IPC handler deadlocks on Windows.
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        show_recording_region(handle, monitor_id, finished)
+    })
+    .await
+    .map_err(crate::error)??;
+    drop(overlay_setup);
+    selection.await.map_err(crate::error)
+}
+
+fn show_recording_region(
+    app: tauri::AppHandle,
+    monitor_id: u32,
+    finished: tokio::sync::oneshot::Sender<Option<Region>>,
+) -> Result<()> {
     if app.get_webview_window("region").is_some() {
         return Err("Alan seçimi zaten açık.".into());
     }
@@ -110,24 +152,50 @@ pub fn open_recording_region(app: tauri::AppHandle, monitor_id: u32) -> Result<(
     let window = tauri::WebviewWindowBuilder::new(
         &app,
         "region",
-        tauri::WebviewUrl::App(format!("index.html?pickRegion={monitor_id}").into()),
+        tauri::WebviewUrl::App("index.html?pickRegion=1".into()),
     )
+    .title(crate::current_text(&app, crate::i18n::Key::CaptureTitle))
     .decorations(false)
+    .shadow(false)
+    .resizable(false)
     .transparent(true)
     .always_on_top(true)
     .skip_taskbar(true)
     .visible(false)
     .build()
     .map_err(crate::error)?;
-    window
-        .set_position(tauri::PhysicalPosition::new(x, y))
-        .map_err(crate::error)?;
-    window
-        .set_size(tauri::PhysicalSize::new(width, height))
-        .map_err(crate::error)?;
-    window.show().map_err(crate::error)?;
-    window.set_focus().map_err(crate::error)?;
-    Ok(())
+    *app.state::<crate::AppState>()
+        .recording_region
+        .lock()
+        .unwrap() = None;
+    let finished = Mutex::new(Some(finished));
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::Destroyed = event {
+            let selection = app
+                .state::<crate::AppState>()
+                .recording_region
+                .lock()
+                .unwrap()
+                .take();
+            if let Some(sender) = finished.lock().unwrap().take() {
+                let _ = sender.send(selection);
+            }
+        }
+    });
+    let result = (|| {
+        #[cfg(windows)]
+        crate::disable_capture_transitions(&window)?;
+        window
+            .set_position(tauri::PhysicalPosition::new(x, y))
+            .map_err(crate::error)?;
+        crate::align_capture_client(&window, x, y, width, height)?;
+        window.show().map_err(crate::error)?;
+        window.set_focus().map_err(crate::error)
+    })();
+    if result.is_err() {
+        let _ = window.destroy();
+    }
+    result
 }
 
 #[tauri::command]
@@ -135,14 +203,18 @@ pub fn finish_recording_region(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     region: Option<Region>,
-    monitor_id: u32,
 ) -> Result<()> {
     if window.label() != "region" {
         return Err("Geçersiz pencere.".into());
     }
-    app.emit_to("main", "recording-region", (monitor_id, region))
-        .map_err(crate::error)?;
-    window.close().map_err(crate::error)
+    let state = app.state::<crate::AppState>();
+    let mut selection = state.recording_region.lock().map_err(crate::error)?;
+    *selection = region;
+    if let Err(error) = window.destroy() {
+        *selection = None;
+        return Err(crate::error(error));
+    }
+    Ok(())
 }
 
 fn physical_region(
@@ -200,18 +272,27 @@ fn ffmpeg_candidates(
         candidates.push(dir.join(name));
         candidates.push(dir.join("resources").join(name));
     }
+    let scoop = profile.map(|p| p.join("scoop"));
     if let Some(path) = search_path {
-        candidates.extend(
-            std::env::split_paths(path)
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.join(name)),
-        );
+        for path in std::env::split_paths(path).filter(|p| !p.as_os_str().is_empty()) {
+            if let Some(scoop) = &scoop {
+                if path
+                    .as_os_str()
+                    .eq_ignore_ascii_case(scoop.join("shims").as_os_str())
+                {
+                    // Control FFmpeg directly so progress, graceful stop and kill
+                    // refer to the encoder rather than a shim process.
+                    candidates.push(scoop.join("apps/ffmpeg/current/bin").join(name));
+                }
+            }
+            candidates.push(path.join(name));
+        }
     }
     // Explorer and startup launches can inherit a PATH from before FFmpeg was
     // installed. Resolve standard per-user installations without requiring a reboot.
-    if let Some(profile) = profile {
-        candidates.push(profile.join("scoop/apps/ffmpeg/current/bin").join(name));
-        candidates.push(profile.join("scoop/shims").join(name));
+    if let Some(scoop) = scoop {
+        candidates.push(scoop.join("apps/ffmpeg/current/bin").join(name));
+        candidates.push(scoop.join("shims").join(name));
     }
     if let Some(local) = local_appdata {
         candidates.push(local.join("Microsoft/WinGet/Links").join(name));
@@ -306,9 +387,55 @@ fn device_names(log: &str) -> Vec<String> {
         .collect()
 }
 fn devices() -> Result<Vec<String>> {
-    let out=command().args(["-hide_banner","-list_devices","true","-f","dshow","-i","dummy"]).output()
-        .map_err(|_| "Kayıt için FFmpeg bulunamadı. ffmpeg.exe dosyasını PATH'e ekleyip ByShoot'u yeniden açın.".to_string())?;
-    Ok(device_names(&String::from_utf8_lossy(&out.stderr)))
+    let mut child = command()
+        .args([
+            "-hide_banner",
+            "-list_devices",
+            "true",
+            "-f",
+            "dshow",
+            "-i",
+            "dummy",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Ses girişleri listelenemedi: {e}"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or("FFmpeg cihaz listesi okunamadı.")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = BufReader::new(stderr).read_to_end(&mut bytes);
+        let _ = tx.send(bytes);
+    });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(
+                    "Ses cihazları 8 saniye içinde listelenemedi. FFmpeg zaman aşımına uğradı."
+                        .into(),
+                );
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(crate::error(e));
+            }
+        }
+    }
+    let bytes = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| "Ses cihazları 8 saniye içinde listelenemedi. FFmpeg zaman aşımına uğradı.")?;
+    Ok(device_names(&String::from_utf8_lossy(&bytes)))
 }
 #[tauri::command]
 pub async fn recording_sources() -> Result<Sources> {
@@ -317,6 +444,7 @@ pub async fn recording_sources() -> Result<Sources> {
             return Ok(Sources {
                 monitors: vec![],
                 audio_devices: vec![],
+                audio_message: None,
                 available: false,
                 message: Some("Ses/video kaydı şu anda Windows'ta kullanılabilir.".into()),
             });
@@ -330,23 +458,31 @@ pub async fn recording_sources() -> Result<Sources> {
                     name: m.name().map_err(crate::error)?,
                     width: m.width().map_err(crate::error)?,
                     height: m.height().map_err(crate::error)?,
+                    primary: m.is_primary().unwrap_or(false),
+                    scale_factor: m.scale_factor().unwrap_or(1.0),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        match devices() {
-            Ok(audio_devices) => Ok(Sources {
-                monitors,
-                audio_devices,
-                available: true,
-                message: None,
-            }),
-            Err(e) => Ok(Sources {
+        if resolve_ffmpeg().is_none() {
+            return Ok(Sources {
                 monitors,
                 audio_devices: vec![],
+                audio_message: None,
                 available: false,
-                message: Some(e),
-            }),
+                message: Some("FFmpeg bulunamadı.".into()),
+            });
         }
+        let (audio_devices, audio_message) = match devices() {
+            Ok(audio_devices) => (audio_devices, None),
+            Err(e) => (vec![], Some(e)),
+        };
+        Ok(Sources {
+            monitors,
+            audio_devices,
+            audio_message,
+            available: true,
+            message: None,
+        })
     })
     .await
     .map_err(crate::error)?
@@ -762,6 +898,23 @@ fn status(app: tauri::AppHandle) -> Result<Status> {
     update(&mut inner);
     Ok(Status {
         recording: inner.recording.is_some(),
+        transition: inner.transition,
+        pending_name: inner
+            .pending
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned()),
+        pending_bytes: inner
+            .pending
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len()),
+        pending_modified: inner
+            .pending
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok())
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()),
         paused: inner.recording.is_some() && inner.session.is_none(),
         pending_path: inner
             .pending
@@ -880,6 +1033,12 @@ fn recording_args(
     }
     Ok(args)
 }
+struct TransitionGuard<'a>(&'a Mutex<Inner>);
+impl Drop for TransitionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).transition = None;
+    }
+}
 #[tauri::command]
 pub async fn start_recording(app: tauri::AppHandle, options: RecordingOptions) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -890,17 +1049,18 @@ pub async fn start_recording(app: tauri::AppHandle, options: RecordingOptions) -
         let mut inner = state.0.lock().map_err(crate::error)?;
         recover(&app, &mut inner)?;
         update(&mut inner);
-        if inner.recording.is_some() || inner.saving {
+        if inner.transition.is_some() || inner.recording.is_some() || inner.saving {
             return Err("Bir kayıt işlemi zaten sürüyor.".into());
         }
         if inner.pending.is_some() {
             return Err("Önce önceki kaydı dosyaya kaydedin.".into());
         }
-        if let Some(audio) = options.audio_device.as_ref() {
-            if !devices()?.contains(audio) {
-                return Err("Seçilen ses girişi artık bağlı değil; listeyi yenileyin.".into());
-            }
+        if app.get_webview_window("region").is_some() {
+            return Err("Önce kayıt alanı seçimini bitirin.".into());
         }
+        inner.transition = Some(Transition::Starting);
+        drop(inner);
+        let _guard = TransitionGuard(&state.0);
         let screen = if options.mode == "video" {
             let m = xcap::Monitor::all()
                 .map_err(crate::error)?
@@ -950,42 +1110,28 @@ pub async fn start_recording(app: tauri::AppHandle, options: RecordingOptions) -
             elapsed: Duration::ZERO,
         };
         write_manifest(&dir, &recording)?;
-        inner.recording = Some(recording);
-        inner.session = match spawn_session(args, segment, log) {
-            Ok(session) => Some(session),
-            Err(error) => {
-                inner.recording = None;
-                return Err(error);
-            }
-        };
-        inner.error = None;
-        let name = inner
-            .session
-            .as_ref()
-            .unwrap()
-            .path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let mut session = spawn_session(args, segment, log)?;
+        let name = filename(&session.path)?;
         if let Err(e) = fs::write(
             dir.join("pending.json"),
             serde_json::to_vec(&name).map_err(crate::error)?,
         ) {
-            inner.session = None;
-            inner.recording = None;
             return Err(format!("Kurtarma bilgisi yazılamadı: {e}"));
         }
-        if let Err(e) = await_first_media(inner.session.as_mut().unwrap()) {
-            let session = inner.session.take().unwrap();
-            inner.recording = None;
+        if let Err(e) = await_first_media(&mut session) {
+            let mut inner = state.0.lock().map_err(crate::error)?;
             if valid_media(&session.path) {
                 inner.pending = Some(session.path.clone());
                 inner.orphan = false;
             }
-            inner.error = Some(format!("{e} Kurtarma: {}", session.path.display()));
-            return Err(inner.error.clone().unwrap());
+            let error = format!("{e} Kurtarma: {}", session.path.display());
+            inner.error = Some(error.clone());
+            return Err(error);
         }
+        let mut inner = state.0.lock().map_err(crate::error)?;
+        inner.recording = Some(recording);
+        inner.session = Some(session);
+        inner.error = None;
         Ok(())
     })
     .await
@@ -996,12 +1142,19 @@ pub async fn pause_recording(app: tauri::AppHandle) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<RecordingState>();
         let mut inner = state.0.lock().map_err(crate::error)?;
+        if inner.transition.is_some() {
+            return Err("Kayıt işlemi sürüyor.".into());
+        }
         let mut session = inner
             .session
             .take()
             .ok_or("Etkin kayıt yok veya kayıt zaten duraklatıldı.")?;
+        inner.transition = Some(Transition::Pausing);
+        drop(inner);
+        let _guard = TransitionGuard(&state.0);
         let elapsed = session.started.elapsed();
         let exit = finish_child(&mut session.child);
+        let mut inner = state.0.lock().map_err(crate::error)?;
         if let Some(recording) = inner.recording.as_mut() {
             recording.elapsed += elapsed;
         }
@@ -1034,48 +1187,61 @@ pub async fn resume_recording(app: tauri::AppHandle) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<RecordingState>();
         let mut inner = state.0.lock().map_err(crate::error)?;
+        if inner.transition.is_some() {
+            return Err("Kayıt işlemi sürüyor.".into());
+        }
         if inner.session.is_some() {
             return Err("Kayıt zaten sürüyor.".into());
         }
-        let recording = inner.recording.as_mut().ok_or("Duraklatılmış kayıt yok.")?;
-        let final_path = &recording.final_path;
-        let extension = final_path.extension().unwrap().to_string_lossy();
-        let path = final_path.with_file_name(format!(
-            "{}-segment-{}.{}",
-            final_path.file_stem().unwrap().to_string_lossy(),
-            recording.segments.len(),
-            extension
-        ));
-        let dir = directory(&app)?;
-        recording.segments.push(path.clone());
-        if let Err(error) = write_manifest(&dir, recording) {
-            recording.segments.pop();
-            return Err(error);
-        }
-        let started = spawn_session(
-            recording.args.clone(),
-            path.clone(),
-            path.with_extension("log"),
-        )
-        .and_then(|mut session| {
-            await_first_media(&mut session)?;
-            Ok(session)
-        });
-        let session = match started {
-            Ok(session) => session,
-            Err(error) => {
-                let rollback = rollback_resume(&dir, recording, &path);
-                let error = match rollback {
-                    Ok(()) => error,
-                    Err(e) => format!("{error} Kurtarma bilgisi güncellenemedi: {e}"),
-                };
-                inner.error = Some(error.clone());
+        let mut recording = inner.recording.take().ok_or("Duraklatılmış kayıt yok.")?;
+        inner.transition = Some(Transition::Resuming);
+        drop(inner);
+        let _guard = TransitionGuard(&state.0);
+        let result = (|| -> Result<Session> {
+            let final_path = &recording.final_path;
+            let extension = final_path.extension().unwrap().to_string_lossy();
+            let path = final_path.with_file_name(format!(
+                "{}-segment-{}.{}",
+                final_path.file_stem().unwrap().to_string_lossy(),
+                recording.segments.len(),
+                extension
+            ));
+            let dir = directory(&app)?;
+            recording.segments.push(path.clone());
+            if let Err(error) = write_manifest(&dir, &recording) {
+                recording.segments.pop();
                 return Err(error);
             }
-        };
-        inner.session = Some(session);
-        inner.error = None;
-        Ok(())
+            let started = spawn_session(
+                recording.args.clone(),
+                path.clone(),
+                path.with_extension("log"),
+            )
+            .and_then(|mut session| {
+                await_first_media(&mut session)?;
+                Ok(session)
+            });
+            match started {
+                Ok(session) => Ok(session),
+                Err(error) => match rollback_resume(&dir, &mut recording, &path) {
+                    Ok(()) => Err(error),
+                    Err(e) => Err(format!("{error} Kurtarma bilgisi güncellenemedi: {e}")),
+                },
+            }
+        })();
+        let mut inner = state.0.lock().map_err(crate::error)?;
+        inner.recording = Some(recording);
+        match result {
+            Ok(session) => {
+                inner.session = Some(session);
+                inner.error = None;
+                Ok(())
+            }
+            Err(error) => {
+                inner.error = Some(error.clone());
+                Err(error)
+            }
+        }
     })
     .await
     .map_err(crate::error)?
@@ -1085,54 +1251,141 @@ pub async fn stop_recording(app: tauri::AppHandle) -> Result<String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<RecordingState>();
         let mut inner = state.0.lock().map_err(crate::error)?;
+        if inner.transition.is_some() {
+            return Err("Kayıt işlemi sürüyor.".into());
+        }
         let recording = inner.recording.take().ok_or("Etkin kayıt yok.")?;
-        if let Some(mut session) = inner.session.take() {
-            let exit = finish_child(&mut session.child);
-            if !matches!(exit, Ok(status) if status.success()) {
-                let error = format!("Kayıt tamamlanamadı. Kurtarma: {}", session.path.display());
-                let recovery_error = recover_recording(&mut inner, &recording);
-                let error = match recovery_error {
-                    Some(e) => format!("{error} {e}"),
-                    None => error,
-                };
+        let session = inner.session.take();
+        inner.transition = Some(Transition::Stopping);
+        drop(inner);
+        let _guard = TransitionGuard(&state.0);
+        let mut inner = Inner::default();
+        let result = (|| -> Result<String> {
+            if let Some(mut session) = session {
+                let exit = finish_child(&mut session.child);
+                if !matches!(exit, Ok(status) if status.success()) {
+                    let error =
+                        format!("Kayıt tamamlanamadı. Kurtarma: {}", session.path.display());
+                    let recovery_error = recover_recording(&mut inner, &recording);
+                    let error = match recovery_error {
+                        Some(e) => format!("{error} {e}"),
+                        None => error,
+                    };
+                    inner.error = Some(error.clone());
+                    return Err(error);
+                }
+            }
+            let valid: Vec<_> = recording
+                .segments
+                .iter()
+                .filter(|p| valid_media(p))
+                .cloned()
+                .collect();
+            if valid.len() != recording.segments.len() {
+                let mut error =
+                    "Bazı kayıt bölümleri doğrulanamadı; tüm dosyalar korundu.".to_string();
+                if let Some(recovery_error) = recover_recording(&mut inner, &recording) {
+                    error.push_str(&format!(" {recovery_error}"));
+                }
                 inner.error = Some(error.clone());
                 return Err(error);
             }
+            let result = join_segments(&valid, &recording.final_path);
+            let path = match result {
+                Ok(path) => path,
+                Err(error) => {
+                    inner.pending = valid.last().cloned();
+                    inner.orphan = true;
+                    inner.error = Some(error.clone());
+                    return Err(error);
+                }
+            };
+            let dir = directory(&app)?;
+            fs::write(
+                dir.join("pending.json"),
+                serde_json::to_vec(&filename(&path)?).map_err(crate::error)?,
+            )
+            .map_err(crate::error)?;
+            inner.pending = Some(path.clone());
+            inner.orphan = false;
+            inner.error = None;
+            Ok(path.to_string_lossy().into_owned())
+        })();
+        let mut state_inner = state.0.lock().map_err(crate::error)?;
+        state_inner.pending = inner.pending;
+        state_inner.error = inner.error;
+        state_inner.orphan = inner.orphan;
+        result
+    })
+    .await
+    .map_err(crate::error)?
+}
+fn discard_pending(dir: &Path, pending: Option<&Path>) -> Result<()> {
+    let mut paths = Vec::new();
+    if let Some(path) = pending {
+        let name = filename(path)?;
+        let local = local_name(dir, &name).ok_or("Kayıt dosya adı geçersiz.")?;
+        if path != local {
+            return Err("Kayıt dosyası kayıt dizininde değil.".into());
         }
-        let valid: Vec<_> = recording
-            .segments
-            .iter()
-            .filter(|p| valid_media(p))
-            .cloned()
-            .collect();
-        if valid.len() != recording.segments.len() {
-            let mut error = "Bazı kayıt bölümleri doğrulanamadı; tüm dosyalar korundu.".to_string();
-            if let Some(recovery_error) = recover_recording(&mut inner, &recording) {
-                error.push_str(&format!(" {recovery_error}"));
+        paths.push(local);
+    }
+    if let Ok(bytes) = fs::read(dir.join(SESSION_MANIFEST)) {
+        if let Ok(manifest) = serde_json::from_slice::<SessionManifest>(&bytes) {
+            let matches = pending.is_some_and(|p| {
+                std::iter::once(&manifest.final_name)
+                    .chain(manifest.segments.iter())
+                    .any(|name| local_name(dir, name).as_deref() == Some(p))
+            });
+            if matches {
+                for name in manifest
+                    .segments
+                    .iter()
+                    .chain(std::iter::once(&manifest.final_name))
+                {
+                    if let Some(path) = local_name(dir, name) {
+                        paths.push(path);
+                    }
+                }
             }
-            inner.error = Some(error.clone());
-            return Err(error);
         }
-        let result = join_segments(&valid, &recording.final_path);
-        let path = match result {
-            Ok(path) => path,
-            Err(error) => {
-                inner.pending = valid.last().cloned();
-                inner.orphan = true;
-                inner.error = Some(error.clone());
-                return Err(error);
+    }
+    for path in paths {
+        for item in [
+            path.clone(),
+            path.with_extension("log"),
+            path.with_extension("concat.txt"),
+        ] {
+            match fs::remove_file(item) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(crate::error(e)),
             }
-        };
-        let dir = directory(&app)?;
-        fs::write(
-            dir.join("pending.json"),
-            serde_json::to_vec(&filename(&path)?).map_err(crate::error)?,
-        )
-        .map_err(crate::error)?;
-        inner.pending = Some(path.clone());
-        inner.orphan = false;
+        }
+    }
+    for name in ["pending.json", SESSION_MANIFEST] {
+        match fs::remove_file(dir.join(name)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(crate::error(e)),
+        }
+    }
+    Ok(())
+}
+#[tauri::command]
+pub async fn discard_recording(app: tauri::AppHandle) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<RecordingState>();
+        let mut inner = state.0.lock().map_err(crate::error)?;
+        if inner.transition.is_some() || inner.recording.is_some() || inner.saving {
+            return Err("Kayıt işlemi sürerken kayıt silinemez.".into());
+        }
+        recover(&app, &mut inner)?;
+        discard_pending(&directory(&app)?, inner.pending.as_deref())?;
+        inner.pending = None;
         inner.error = None;
-        Ok(path.to_string_lossy().into_owned())
+        inner.orphan = false;
+        Ok(())
     })
     .await
     .map_err(crate::error)?
@@ -1542,6 +1795,50 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
     #[test]
+    fn discard_removes_only_matching_recording() {
+        let dir = save_test_directory("discard");
+        let pending = dir.join("segment.wav");
+        let final_path = dir.join("final.wav");
+        let unrelated = dir.join("unrelated.wav");
+        for path in [
+            &pending,
+            &final_path,
+            &unrelated,
+            &pending.with_extension("log"),
+        ] {
+            fs::write(path, b"data").unwrap();
+        }
+        write_manifest(
+            &dir,
+            &Recording {
+                args: vec![],
+                segments: vec![pending.clone()],
+                final_path: final_path.clone(),
+                elapsed: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        fs::write(dir.join("pending.json"), b"\"segment.wav\"").unwrap();
+        discard_pending(&dir, Some(&pending)).unwrap();
+        assert!(
+            !pending.exists() && !final_path.exists() && !pending.with_extension("log").exists()
+        );
+        assert!(!dir.join("pending.json").exists() && !dir.join(SESSION_MANIFEST).exists());
+        assert!(unrelated.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn transition_clears_on_failure_and_panic() {
+        let state = Mutex::new(Inner::default());
+        let result = std::panic::catch_unwind(|| {
+            state.lock().unwrap().transition = Some(Transition::Starting);
+            let _guard = TransitionGuard(&state);
+            panic!("simulated failure");
+        });
+        assert!(result.is_err());
+        assert!(state.lock().unwrap().transition.is_none());
+    }
+    #[test]
     fn parses_only_audio_devices() {
         assert_eq!(device_names("[dshow] \"Mic (USB)\" (audio)\n[dshow] \"Camera\" (video)\n Alternative name \"secret\""),vec!["Mic (USB)"]);
     }
@@ -1640,6 +1937,25 @@ mod tests {
             child = child.parent().unwrap().to_path_buf();
         }
         fs::remove_dir(directory).unwrap();
+    }
+    #[test]
+    fn direct_scoop_ffmpeg_takes_precedence_over_its_path_shim() {
+        let profile = Path::new("profile");
+        let scoop = profile.join("scoop");
+        let shims = scoop.join("shims");
+        let path = std::env::join_paths([Path::new("custom"), shims.as_path()]).unwrap();
+        let candidates = ffmpeg_candidates(None, Some(profile), None, Some(&path));
+        let binary = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        assert_eq!(candidates[0], Path::new("custom").join(binary));
+        assert_eq!(
+            candidates[1],
+            scoop.join("apps/ffmpeg/current/bin").join(binary)
+        );
+        assert_eq!(candidates[2], shims.join(binary));
     }
     #[test]
     #[cfg(windows)]
