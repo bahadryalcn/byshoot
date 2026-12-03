@@ -12,7 +12,9 @@ built with Rust, Tauri and TypeScript using the system WebView.
 
 - Select an area across multiple monitors, including negative screen positions.
 - Draw, highlight, add arrows and notes, number steps, or pixelate private details.
-  Select, move, delete or re-edit an annotation after drawing it.
+  Select, move, delete or re-edit an annotation after drawing it. Pick a preset
+  colour from the toolbar; the colour and each tool's line width are remembered
+  for the next capture.
 - Copy image pixels to the clipboard or save PNG/JPEG files.
 - Record a whole monitor or a selected area to MP4, optionally with an audio
   input, or record audio alone to WAV on Windows. Pause and resume while
@@ -40,7 +42,7 @@ the default capture shortcut is **Cmd+Shift+S**.
 
 ### Recording
 
-Open **Kayıt**, choose **Ekran videosu** or **Yalnız ses**, select the monitor
+Open **Kayıt**, choose **Ekran** or **Yalnız ses**, select the monitor
 and audio input, then choose **Kaydı başlat**. Choose **Alan seç** to drag the
 area of the monitor to record. **Duraklat** and **Devam et** pause and resume;
 the parts are joined into one file when you stop. Stop with **Kaydı durdur**
