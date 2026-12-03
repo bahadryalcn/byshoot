@@ -21,7 +21,14 @@ import {
   type Tool,
 } from "./drawing";
 import "./editor.css";
-import { setLanguage, t } from "./i18n";
+import {
+  loadEditorPrefs,
+  saveEditorPrefs,
+  widthFor,
+  MIN_WIDTH,
+  MAX_WIDTH,
+} from "./editor-prefs";
+import { setLanguage, t, type I18nKey } from "./i18n";
 import {
   ANNOTATION_TEXT,
   StrokeHistory,
@@ -74,7 +81,7 @@ export async function mountEditor(
   } catch {
     /* keep default language */
   }
-  container.innerHTML = `<section class="capture-editor" aria-label="${t("editor.label")}"><canvas class="capture-canvas" aria-label="${t("editor.canvasLabel")}"></canvas><div class="capture-guide"><strong>${demo ? "DEMO · BYSHOOT" : "BYSHOOT"}</strong><span>${t("editor.guideSelect")}</span><kbd>Esc</kbd><span>${t("editor.cancel")}</span></div><div class="capture-dimensions"></div><div class="capture-tools" role="toolbar" aria-label="${t("editor.toolsLabel")}"></div><div class="capture-actions" role="toolbar" aria-label="${t("editor.actionsLabel")}"></div><div class="capture-toast" role="status" aria-live="polite"></div><dialog class="capture-dialog"><form method="dialog"><h2>${t("editor.shareTitle")}</h2><p>${t("editor.shareDefaultBody")}</p><div><button value="cancel">${t("editor.cancel")}</button><button value="upload" class="upload-confirm">${t("editor.shareConfirm")}</button></div></form></dialog></section>`;
+  container.innerHTML = `<section class="capture-editor" aria-label="${t("editor.label")}"><canvas class="capture-canvas" aria-label="${t("editor.canvasLabel")}"></canvas><div class="capture-guide"><strong>${demo ? "ByShoot demo" : "ByShoot"}</strong><span>${t("editor.guideSelect")}</span><kbd>Esc</kbd><span>${t("editor.cancel")}</span></div><div class="capture-dimensions"></div><div class="capture-tools" role="toolbar" aria-label="${t("editor.toolsLabel")}"></div><div class="capture-actions" role="toolbar" aria-label="${t("editor.actionsLabel")}"></div><div class="capture-toast" role="status" aria-live="polite"></div><dialog class="capture-dialog"><form method="dialog"><h2>${t("editor.shareTitle")}</h2><p>${t("editor.shareDefaultBody")}</p><div><button value="cancel">${t("editor.cancel")}</button><button value="upload" class="upload-confirm">${t("editor.shareConfirm")}</button></div></form></dialog></section>`;
   const root = container.querySelector<HTMLElement>(".capture-editor")!,
     canvas = root.querySelector<HTMLCanvasElement>("canvas")!;
   const displayCtx = canvas.getContext("2d", { alpha: false })!;
@@ -91,6 +98,8 @@ export async function mountEditor(
   dock.hidden = true;
   root.append(dock);
   dock.append(tools, actions);
+  // Colour and per-tool widths survive between captures and app restarts.
+  const editorPrefs = loadEditorPrefs();
   let image = new Image(),
     capture: Capture | null = null,
     selection: Rect | null = null,
@@ -99,8 +108,8 @@ export async function mountEditor(
     preview: Stroke | null = null,
     active: Stroke | null = null,
     tool: Tool = "select",
-    color = "#fa5f55",
-    width = 4,
+    color = editorPrefs.color,
+    width = widthFor(editorPrefs, "select"),
     settings: Settings = defaultSettings,
     cursorBitmap: HTMLImageElement | null = null,
     cursorOn = false,
@@ -224,6 +233,8 @@ export async function mountEditor(
   };
   const setTool = (next: Tool) => {
     tool = next;
+    width = widthFor(editorPrefs, next);
+    widthInput.value = String(width);
     if (next !== "select") selected = null;
     tools.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((b) => {
       b.setAttribute("aria-pressed", String(b.dataset.tool === tool));
@@ -266,33 +277,94 @@ export async function mountEditor(
       ]),
     );
   };
+  const separator = () => {
+    const s = document.createElement("span");
+    s.className = "capture-sep";
+    s.setAttribute("aria-hidden", "true");
+    return s;
+  };
   labels.forEach(([name, _icon, title, key]) => {
     const b = button("", `${title} (${key})`, () => setTool(name));
     setIcon(b, toolIcons[name]);
     b.dataset.tool = name;
     tools.append(b);
+    if (name === "select") tools.append(separator());
+  });
+  tools.append(separator());
+  // Annotation colours: data values drawn into the image, not UI tokens.
+  const swatchColors: Array<[string, I18nKey]> = [
+    ["#fa5f55", "editor.colors.red"],
+    ["#ff9f1a", "editor.colors.orange"],
+    ["#ffd43b", "editor.colors.yellow"],
+    ["#2fbf71", "editor.colors.green"],
+    ["#4da3ff", "editor.colors.blue"],
+    ["#1f2328", "editor.colors.black"],
+  ];
+  const swatches = document.createElement("div");
+  swatches.className = "capture-swatches";
+  swatches.setAttribute("role", "group");
+  swatches.setAttribute("aria-label", t("editor.swatches"));
+  const swatchButtons = swatchColors.map(([hex, key]) => {
+    const b = button("", t(key), () => setColor(hex));
+    b.className = "capture-swatch";
+    b.dataset.color = hex;
+    b.style.setProperty("--swatch", hex);
+    swatches.append(b);
+    return b;
   });
   const colorInput = document.createElement("input");
   colorInput.type = "color";
   colorInput.value = color;
-  colorInput.title = t("editor.color");
-  colorInput.setAttribute("aria-label", t("editor.color"));
-  colorInput.oninput = () => (color = colorInput.value);
-  colorInput.onchange = () => colorInput.blur();
-  tools.append(colorInput);
+  colorInput.title = t("editor.colorCustom");
+  colorInput.setAttribute("aria-label", t("editor.colorCustom"));
+  function syncSwatches() {
+    const current = color.toLowerCase();
+    swatchButtons.forEach((b) =>
+      b.setAttribute("aria-pressed", String(b.dataset.color === current)),
+    );
+    colorInput.classList.toggle(
+      "is-custom",
+      !swatchColors.some(([hex]) => hex === current),
+    );
+  }
+  function setColor(next: string) {
+    color = next;
+    colorInput.value = next;
+    syncSwatches();
+    editorPrefs.color = color;
+    saveEditorPrefs(editorPrefs);
+  }
+  colorInput.oninput = () => {
+    color = colorInput.value;
+    editorPrefs.color = color;
+    syncSwatches();
+  };
+  colorInput.onchange = () => {
+    saveEditorPrefs(editorPrefs);
+    colorInput.blur();
+  };
+  syncSwatches();
+  swatches.append(colorInput);
+  tools.append(swatches);
   const widthInput = document.createElement("input");
   widthInput.type = "range";
-  widthInput.min = "1";
-  widthInput.max = "12";
+  widthInput.min = String(MIN_WIDTH);
+  widthInput.max = String(MAX_WIDTH);
   widthInput.value = String(width);
   widthInput.title = t("editor.width");
   widthInput.setAttribute("aria-label", t("editor.width"));
-  widthInput.oninput = () => (width = Number(widthInput.value));
-  widthInput.onchange = () => widthInput.blur();
-  tools.append(widthInput);
+  widthInput.oninput = () => {
+    width = Number(widthInput.value);
+    editorPrefs.widths[tool] = width;
+  };
+  widthInput.onchange = () => {
+    saveEditorPrefs(editorPrefs);
+    widthInput.blur();
+  };
+  tools.append(widthInput, separator());
   const undoButton = button("↶", t("editor.undo"), () => undo()),
     redoButton = button("↷", t("editor.redo"), () => redoStroke());
-  tools.append(undoButton, redoButton);
+  tools.append(undoButton, redoButton, separator());
   setIcon(undoButton, Undo2);
   setIcon(redoButton, Redo2);
   const cursorTitle = () => `${t("editor.cursorTitle")} (M)`;
@@ -1048,7 +1120,9 @@ export async function mountEditor(
       const b = tools.querySelector<HTMLElement>(`[data-tool="${name}"]`);
       if (b) setTitle(b, `${title} (${key})`);
     });
-    setTitle(colorInput, t("editor.color"));
+    setTitle(colorInput, t("editor.colorCustom"));
+    swatches.setAttribute("aria-label", t("editor.swatches"));
+    swatchButtons.forEach((b, i) => setTitle(b, t(swatchColors[i][1])));
     setTitle(widthInput, t("editor.width"));
     setTitle(undoButton, t("editor.undo"));
     setTitle(redoButton, t("editor.redo"));

@@ -8,6 +8,9 @@ import {
   Mic,
   Monitor,
   RefreshCw,
+  Crop,
+  Pause,
+  Play,
   Square,
   Download,
   Trash2,
@@ -118,14 +121,14 @@ function pendingMeta(status: Status) {
     if (!Number.isNaN(d.getTime()))
       parts.push(d.toLocaleString(dateLocale(), { dateStyle: "medium", timeStyle: "short" }));
   }
-  return parts.join(" · ");
+  return parts.join(", ");
 }
 
 const FFMPEG_COMMANDS = ["winget install Gyan.FFmpeg", "scoop install ffmpeg"];
 
 export function mountRecording(container: HTMLElement): () => void {
   container.innerHTML = `<section class="recording-view" aria-labelledby="recording-heading">
-  <header class="recording-heading"><h1 id="recording-heading">${t("rec.title")}</h1><p>${t("rec.subtitle")}</p></header>
+  <header class="recording-heading"><div><h1 id="recording-heading">${t("rec.title")}</h1><p>${t("rec.subtitle")}</p></div><button type="button" class="recording-refresh" data-refresh aria-label="${t("rec.refreshAria")}" title="${t("rec.refreshAria")}"><span data-icon="refresh"></span><span data-refresh-label>${t("rec.refresh")}</span></button></header>
   <div class="recording-card" data-card>
    <div class="recording-state"><span class="recording-indicator" aria-hidden="true"></span><span data-state></span><output class="recording-clock" role="timer" aria-live="off" aria-label="${t("rec.clockLabel")}">00:00</output></div>
    <div class="recording-pending" data-pending hidden>
@@ -138,7 +141,7 @@ export function mountRecording(container: HTMLElement): () => void {
    </div>
    <div class="recording-actions" data-live hidden>
     <button type="button" class="recording-stop" data-stop><span data-icon="square"></span><span data-stop-label>${t("rec.stop")}</span></button>
-    <button type="button" data-pause></button>
+    <button type="button" class="recording-pause" data-pause><span data-icon="pause"></span><span data-icon="play"></span><span data-pause-label></span></button>
    </div>
   </div>
   <div class="recording-error" data-error role="alert" hidden>
@@ -158,20 +161,21 @@ export function mountRecording(container: HTMLElement): () => void {
     <button type="button" data-mode="audio" aria-pressed="false"><span data-icon="mic"></span>${t("rec.modeAudio")}<small>WAV</small></button>
    </div>
    <div class="recording-fields">
-    <label data-screen-label><span class="recording-field-label"><span data-icon="monitor"></span>${t("rec.screen")}</span><select data-screen aria-label="${t("rec.screenAria")}" disabled><option value="">${t("rec.screensLoading")}</option></select></label>
-    <div data-region-label class="recording-field"><span class="recording-field-label">${t("rec.area")}</span>
-     <div class="recording-segment recording-segment-small" role="group" aria-label="${t("rec.area")}">
-      <button type="button" data-area="full" aria-pressed="true">${t("rec.areaFull")}</button>
-      <button type="button" data-area="selected" aria-pressed="false">${t("rec.areaSelected")}</button>
+    <label class="recording-row" data-screen-label><span class="recording-field-label"><span data-icon="monitor"></span>${t("rec.screen")}</span><select data-screen aria-label="${t("rec.screenAria")}" disabled><option value="">${t("rec.screensLoading")}</option></select></label>
+    <div data-region-label class="recording-row recording-field"><span class="recording-field-label"><span data-icon="crop"></span>${t("rec.area")}</span>
+     <div class="recording-area">
+      <div class="recording-segment recording-segment-small" role="group" aria-label="${t("rec.area")}">
+       <button type="button" data-area="full" aria-pressed="true">${t("rec.areaFull")}</button>
+       <button type="button" data-area="selected" aria-pressed="false">${t("rec.areaSelected")}</button>
+      </div>
+      <div class="recording-region-line" data-region-tools hidden><button type="button" data-pick>${t("rec.pickArea")}</button><span data-region-size role="status"></span></div>
      </div>
-     <div class="recording-region-line" data-region-tools hidden><button type="button" data-pick>${t("rec.pickArea")}</button><span data-region-size role="status"></span></div>
     </div>
-    <label><span class="recording-field-label"><span data-icon="mic"></span>${t("rec.audioInput")}</span><select data-audio aria-describedby="recording-audio-hint" disabled><option value="">${t("rec.noAudio")}</option></select></label>
+    <label class="recording-row"><span class="recording-field-label"><span data-icon="mic"></span>${t("rec.audioInput")}</span><select data-audio aria-describedby="recording-audio-hint" disabled><option value="">${t("rec.noAudio")}</option></select></label>
    </div>
    <p id="recording-audio-hint" class="recording-input-hint"></p>
    <details class="recording-help"><summary>${t("rec.helpSummary")}</summary><p>${t("rec.helpBody")}</p></details>
-   <button type="button" class="recording-start" data-start disabled><span class="recording-spinner" aria-hidden="true"></span><span class="recording-button-dot" aria-hidden="true"></span><span data-start-label>${t("rec.start")}</span></button>
-   <div class="recording-sub"><button type="button" class="recording-refresh" data-refresh aria-label="${t("rec.refreshAria")}"><span data-icon="refresh"></span><span data-refresh-label>${t("rec.refresh")}</span></button></div>
+   <div class="recording-go"><button type="button" class="recording-start" data-start disabled><span class="recording-spinner" aria-hidden="true"></span><span class="recording-button-dot" aria-hidden="true"></span><span data-start-label>${t("rec.start")}</span></button></div>
   </div>
   <p class="recording-status" role="status" aria-live="polite" aria-atomic="true"></p>
  </section>`;
@@ -181,6 +185,9 @@ export function mountRecording(container: HTMLElement): () => void {
     mic: Mic,
     monitor: Monitor,
     refresh: RefreshCw,
+    crop: Crop,
+    pause: Pause,
+    play: Play,
     square: Square,
     download: Download,
     trash: Trash2,
@@ -191,6 +198,7 @@ export function mountRecording(container: HTMLElement): () => void {
     svg.setAttribute("aria-hidden", "true");
     svg.setAttribute("focusable", "false");
     svg.setAttribute("stroke-width", "1.7");
+    svg.setAttribute("data-glyph", el.dataset.icon!);
     el.replaceWith(svg);
   });
   const $ = <T extends HTMLElement = HTMLElement>(sel: string) => root.querySelector<T>(sel)!;
@@ -246,7 +254,7 @@ export function mountRecording(container: HTMLElement): () => void {
     if (!sources) return;
     screen.replaceChildren(
       ...sources.monitors.map(
-        (m) => new Option(`${m.name} · ${m.width} × ${m.height}`, String(m.id)),
+        (m) => new Option(`${m.name} (${m.width} × ${m.height})`, String(m.id)),
       ),
     );
     if (!sources.monitors.length) screen.add(new Option(t("rec.noScreens"), ""));
@@ -278,6 +286,7 @@ export function mountRecording(container: HTMLElement): () => void {
     const monitor = sources?.monitors.find((item) => String(item.id) === screen.value);
     const size = region && monitor ? regionPixelSize(region, monitor.scaleFactor ?? 1, monitor) : null;
     root.dataset.mode = choice.mode;
+    root.dataset.paused = String(status.recording && status.paused);
     root.dataset.state = activeOperation ?? (status.recording ? "recording" : pending ? "pending" : "idle");
     root.setAttribute("aria-busy", String(busy || loadingSources));
     for (const b of modeButtons) {
@@ -310,7 +319,7 @@ export function mountRecording(container: HTMLElement): () => void {
     $("[data-live]").hidden = !status.recording;
     stop.disabled = busy;
     pause.disabled = busy;
-    pause.textContent =
+    $("[data-pause-label]").textContent =
       activeOperation === "pausing"
         ? t("rec.pausing")
         : activeOperation === "resuming"
@@ -330,6 +339,7 @@ export function mountRecording(container: HTMLElement): () => void {
     $("[data-delete-label]").textContent =
       operation === "deleting" ? t("rec.deleting") : t("rec.delete");
     refresh.disabled = !native || locked || loadingSources;
+    refresh.hidden = pending || status.recording;
     $("[data-refresh-label]").textContent = loadingSources ? t("rec.refreshing") : t("rec.refresh");
     const operationLabels = {
       starting: "rec.state.starting",

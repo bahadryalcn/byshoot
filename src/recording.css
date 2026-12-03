@@ -2,7 +2,7 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding-block: 18px 14px;
+  padding-block: 16px 0;
   color: var(--ink);
   font-size: 12px;
   line-height: 1.5;
@@ -10,134 +10,163 @@
 .recording-view [hidden] {
   display: none !important;
 }
-.recording-heading h1 {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 650;
-  letter-spacing: -0.5px;
-  line-height: 1.25;
-}
-.recording-heading p {
-  margin: 5px 0 0;
-  color: var(--muted);
-}
 .recording-view svg {
   inline-size: 16px;
   block-size: 16px;
   flex: none;
 }
-.recording-fields {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+
+/* Heading: title on the left, source refresh on the right */
+.recording-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 12px;
 }
-.recording-view[data-mode="audio"] .recording-fields {
-  grid-template-columns: 1fr;
+.recording-heading h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.4px;
+  line-height: 1.25;
 }
-.recording-fields > label,
-.recording-fields > .recording-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-inline-size: 0;
-}
-.recording-field-label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 600;
-}
-.recording-field-label svg {
+.recording-heading p {
+  margin: 4px 0 0;
   color: var(--muted);
-  inline-size: 14px;
-  block-size: 14px;
 }
-.recording-fields select {
-  inline-size: 100%;
-  min-block-size: 35px;
-  padding: 7px 8px;
+
+/* Shared button recipe */
+.recording-view button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-block-size: 36px;
+  padding: 8px 13px;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: var(--radius-s);
   background: var(--surface);
   color: var(--ink);
   font-size: 12px;
-  text-overflow: ellipsis;
+  font-weight: 600;
+  line-height: 1.3;
+  transition:
+    background-color var(--dur-micro) var(--ease),
+    border-color var(--dur-micro) var(--ease),
+    color var(--dur-micro) var(--ease),
+    transform var(--dur-micro) var(--ease);
 }
-.recording-fields select:disabled {
+.recording-view button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.recording-view[aria-busy="true"] button:disabled {
+  cursor: progress;
+}
+.recording-view button.recording-refresh {
+  flex: none;
+  min-block-size: 32px;
+  padding: 6px 10px;
+  border-color: transparent;
+  background: transparent;
   color: var(--muted);
-  opacity: 1;
-  background: color-mix(in oklch, var(--surface), var(--ink) 2%);
+  font-weight: 550;
 }
-.recording-view p.recording-input-hint {
-  margin: -5px 0 0;
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1.45;
-}
-.recording-help {
-  margin-block-start: -5px;
-  color: var(--muted);
-  font-size: 11px;
-}
-.recording-help summary,
-.recording-recovery summary {
-  cursor: pointer;
-  inline-size: fit-content;
-  text-underline-offset: 3px;
-}
-.recording-help p {
-  margin: 6px 0 0;
-  max-inline-size: 65ch;
-  line-height: 1.55;
-}
+
+/* Status card: a quiet line when idle, a panel while recording or waiting */
 .recording-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: color-mix(in oklch, var(--surface), var(--ink) 2%);
-}
-.recording-view[data-state="pending"] .recording-card {
-  border-color: color-mix(in oklch, var(--line), var(--ink) 25%);
-  background: var(--surface);
+  gap: 12px;
 }
 .recording-state {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-block-size: 22px;
-  color: var(--ink);
-  font-size: 13px;
+  min-block-size: 20px;
+  color: var(--muted);
+  font-size: 12px;
   font-weight: 600;
 }
 .recording-indicator {
-  inline-size: 7px;
-  block-size: 7px;
+  inline-size: 8px;
+  block-size: 8px;
   flex: none;
   border-radius: 50%;
   background: var(--muted);
 }
 .recording-view[data-state="idle"] .recording-indicator {
-  background: oklch(55% 0.13 163);
-}
-.recording-view[data-state="recording"] .recording-indicator,
-.recording-view[data-state="stopping"] .recording-indicator {
-  background: oklch(48% 0.17 25);
+  background: var(--accent);
 }
 .recording-clock {
   margin-inline-start: auto;
-  font-size: 18px;
-  font-weight: 600;
+  color: var(--ink);
+  font-size: 32px;
+  font-weight: 650;
   line-height: 1;
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.03em;
+}
+
+.recording-view:is(
+    [data-state="recording"],
+    [data-state="pausing"],
+    [data-state="resuming"],
+    [data-state="stopping"]
+  )
+  .recording-card {
+  padding: 16px;
+  border: 1px solid var(--rec-line);
+  border-radius: var(--radius-l);
+  background: var(--rec-soft);
+}
+.recording-view:is(
+    [data-state="recording"],
+    [data-state="pausing"],
+    [data-state="resuming"],
+    [data-state="stopping"]
+  )
+  .recording-state {
+  color: var(--rec-ink);
+  font-size: 13px;
+}
+.recording-view[data-state="recording"] .recording-indicator,
+.recording-view[data-state="stopping"] .recording-indicator {
+  background: var(--rec);
+  inline-size: 10px;
+  block-size: 10px;
+  animation: rec-pulse 1.6s ease-in-out infinite;
+}
+.recording-view[data-paused="true"] .recording-indicator {
+  animation: none;
+  background: var(--muted);
+}
+
+.recording-view:is(
+    [data-state="pending"],
+    [data-state="saving"],
+    [data-state="deleting"]
+  )
+  .recording-card {
+  padding: 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-l);
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+}
+.recording-view:is(
+    [data-state="pending"],
+    [data-state="saving"],
+    [data-state="deleting"]
+  )
+  .recording-state {
+  color: var(--ink);
+  font-size: 13px;
 }
 .recording-pending {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
 .recording-pending strong {
   font-size: 13px;
@@ -147,7 +176,7 @@
   color: var(--muted);
 }
 .recording-pending p {
-  margin: 6px 0 4px;
+  margin: 6px 0 6px;
   color: var(--muted);
   max-inline-size: 60ch;
 }
@@ -156,36 +185,24 @@
   flex-wrap: wrap;
   gap: 8px;
 }
-.recording-view button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  min-block-size: 36px;
-  padding: 8px 13px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--surface);
-  color: var(--ink);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.3;
-}
-.recording-view button:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-.recording-view[aria-busy="true"] button:disabled {
-  cursor: progress;
+.recording-actions button {
+  flex: 1 1 140px;
+  min-block-size: 42px;
+  font-size: 13px;
 }
 .recording-view button.recording-primary {
   border-color: transparent;
   background: var(--mint);
+  color: var(--on-mint);
 }
-.recording-view button.recording-danger,
+.recording-view button.recording-danger {
+  border-color: var(--rec-line);
+  color: var(--rec-ink);
+}
 .recording-view button.recording-stop {
-  border-color: color-mix(in oklch, var(--line), oklch(48% 0.17 25) 30%);
-  color: oklch(43% 0.15 25);
+  border-color: transparent;
+  background: var(--rec);
+  color: var(--on-rec);
 }
 .recording-stop svg {
   inline-size: 13px;
@@ -193,29 +210,42 @@
   fill: currentColor;
   stroke-width: 0;
 }
+.recording-view button.recording-pause {
+  border-color: var(--rec-line);
+}
+.recording-pause svg {
+  fill: currentColor;
+  stroke-width: 0;
+}
+.recording-view[data-paused="true"] .recording-pause [data-glyph="pause"],
+.recording-view:not([data-paused="true"]) .recording-pause [data-glyph="play"] {
+  display: none;
+}
+
+/* Errors and missing FFmpeg */
 .recording-error {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
   padding: 12px 14px;
-  border: 1px solid color-mix(in oklch, var(--line), oklch(48% 0.17 25) 45%);
-  border-radius: 8px;
-  background: color-mix(in oklch, var(--surface), oklch(60% 0.17 25) 8%);
+  border: 1px solid var(--rec-line);
+  border-radius: var(--radius-m);
+  background: var(--rec-soft);
   color: var(--ink);
 }
 .recording-error-head {
   display: flex;
   align-items: center;
   gap: 7px;
-  color: oklch(42% 0.14 25);
+  color: var(--rec-ink);
 }
 .recording-error pre {
   inline-size: 100%;
   max-block-size: 160px;
   margin: 0;
   overflow: auto;
-  font: 11px/1.5 ui-monospace, Consolas, monospace;
+  font: 11px/1.5 var(--font-mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
@@ -237,66 +267,158 @@
   border-radius: 5px;
   background: var(--surface);
   color: var(--ink);
-  font-size: 11px;
+  font: 11px var(--font-mono);
   user-select: all;
 }
+
+/* Setup: mode, then a list of labelled rows, then Start */
 .recording-controls {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 .recording-segment {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 3px;
   padding: 3px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: color-mix(in oklch, var(--surface), var(--ink) 3%);
+  border-radius: var(--radius-m);
+  background: var(--surface-3);
 }
 .recording-view .recording-segment button {
+  min-block-size: 38px;
   border-color: transparent;
   background: transparent;
   color: var(--muted);
-  font-weight: 500;
+  font-size: 13px;
+  font-weight: 550;
 }
 .recording-view .recording-segment button[aria-pressed="true"] {
   background: var(--surface);
   color: var(--ink);
   font-weight: 650;
-  box-shadow: 0 0 0 1px var(--line);
+  box-shadow: var(--shadow-1), 0 0 0 1px var(--line);
+}
+.recording-view .recording-segment button[aria-pressed="true"] svg {
+  color: var(--accent);
 }
 .recording-segment small {
-  margin-inline-start: auto;
+  margin-inline-start: 2px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--muted);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: 600;
 }
-.recording-segment-small button {
-  min-block-size: 33px;
+.recording-view .recording-segment-small button {
+  min-block-size: 30px;
+  font-size: 12px;
 }
-.recording-field {
+
+.recording-fields {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--surface);
+}
+.recording-row {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px 8px 12px;
+  border-block-end: 1px solid var(--line);
+}
+.recording-row:last-child {
+  border-block-end: 0;
+}
+.recording-field-label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+}
+.recording-field-label svg {
+  color: var(--muted);
+  inline-size: 15px;
+  block-size: 15px;
+}
+.recording-fields select {
+  inline-size: 100%;
+  min-block-size: 34px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+.recording-fields select:disabled {
+  color: var(--muted);
+  background: var(--surface-2);
+  cursor: not-allowed;
+}
+.recording-fields select[aria-invalid="true"] {
+  border-color: var(--rec-line);
+}
+.recording-area {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  min-inline-size: 0;
 }
 .recording-region-line {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-block-size: 0;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
-.recording-region-line button {
+.recording-view .recording-region-line button {
   min-block-size: 28px;
   padding: 4px 10px;
 }
+.recording-view p.recording-input-hint {
+  margin: -2px 0 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.recording-help {
+  margin-block-start: -4px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.recording-help summary {
+  cursor: pointer;
+  inline-size: fit-content;
+  text-underline-offset: 3px;
+}
+.recording-help p {
+  margin: 6px 0 0;
+  max-inline-size: 65ch;
+  line-height: 1.55;
+}
+
+/* Start stays in view at the bottom of the scroll area */
+.recording-go {
+  position: sticky;
+  inset-block-end: 0;
+  z-index: 1;
+  margin-block-start: 2px;
+  padding-block: 8px 14px;
+  background: var(--bg);
+}
 .recording-view button.recording-start {
   inline-size: 100%;
-  min-block-size: 52px;
+  min-block-size: 46px;
   border-color: transparent;
+  border-radius: var(--radius-m);
   background: var(--mint);
-  font-size: 15px;
+  color: var(--on-mint);
+  font-size: 14px;
   font-weight: 700;
 }
 .recording-spinner {
@@ -314,34 +436,29 @@
 .recording-start.is-starting .recording-button-dot {
   display: none;
 }
-.recording-start.is-starting:disabled {
+.recording-view .recording-start.is-starting:disabled {
   opacity: 0.85;
+  cursor: not-allowed;
+}
+.recording-view[aria-busy="true"] .recording-start.is-starting {
+  cursor: progress;
 }
 .recording-button-dot {
-  inline-size: 9px;
-  block-size: 9px;
+  inline-size: 10px;
+  block-size: 10px;
   flex: none;
   border-radius: 50%;
-  background: oklch(48% 0.17 25);
+  background: var(--rec);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--surface), transparent 50%);
 }
 @keyframes recording-spin {
   to {
     transform: rotate(360deg);
   }
 }
-.recording-sub {
-  display: flex;
-  justify-content: flex-end;
-}
-.recording-view button.recording-refresh {
-  padding-inline: 9px;
-  border-color: transparent;
-  background: transparent;
-  color: var(--muted);
-  font-weight: 500;
-}
+
 .recording-status {
-  margin: 0;
+  margin: 0 0 14px;
   max-block-size: 96px;
   overflow: auto;
   overflow-wrap: anywhere;
@@ -352,42 +469,71 @@
   scrollbar-color: var(--line) transparent;
 }
 .recording-status[data-tone="error"] {
-  color: oklch(42% 0.14 25);
+  color: var(--rec-ink);
 }
 .recording-status[data-tone="success"] {
-  color: oklch(36% 0.09 163);
+  color: var(--accent-strong);
 }
 .recording-view :focus-visible {
-  outline: 2px solid var(--ink);
+  outline: 2px solid var(--focus);
   outline-offset: 3px;
 }
 .recording-view ::selection {
-  background: var(--mint);
+  background: var(--selection);
   color: var(--ink);
 }
+
 @media (hover: hover) and (pointer: fine) {
   .recording-view button:not(:disabled):hover {
-    background: color-mix(in oklch, var(--surface), var(--ink) 5%);
+    background: var(--surface-2);
+  }
+  .recording-view button.recording-refresh:not(:disabled):hover {
+    background: var(--surface-3);
+    color: var(--ink);
+  }
+  .recording-view .recording-segment button:not(:disabled):not([aria-pressed="true"]):hover {
+    background: color-mix(in oklch, var(--surface), transparent 50%);
+    color: var(--ink);
   }
   .recording-view button.recording-start:not(:disabled):hover,
   .recording-view button.recording-primary:not(:disabled):hover {
-    background: color-mix(in oklch, var(--mint), var(--surface) 15%);
+    background: var(--mint-hover);
+  }
+  .recording-view button.recording-stop:not(:disabled):hover {
+    background: color-mix(in oklch, var(--rec), var(--shadow-ink) 12%);
+  }
+  .recording-view button.recording-danger:not(:disabled):hover {
+    background: var(--rec-soft);
   }
   .recording-help summary:hover {
+    color: var(--ink);
     text-decoration: underline;
   }
 }
-@media (max-width: 440px) {
-  .recording-fields {
-    grid-template-columns: 1fr;
-    gap: 10px;
+.recording-view button.recording-start:active:not(:disabled) {
+  transform: scale(0.99);
+}
+@media (max-height: 520px) {
+  .recording-heading p {
+    display: none;
   }
   .recording-view {
-    gap: 11px;
+    gap: 10px;
+    padding-block-start: 12px;
+  }
+}
+@media (max-width: 480px) {
+  .recording-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .recording-view button.recording-refresh [data-refresh-label] {
+    display: none;
   }
 }
 @media (prefers-reduced-motion: reduce) {
   .recording-spinner {
-    animation-duration: 2.4s;
+    animation-duration: 2.4s !important;
+    animation-iteration-count: infinite !important;
   }
 }

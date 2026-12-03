@@ -15,8 +15,20 @@ import {
   Check,
   RotateCcw,
   LoaderCircle,
+  SlidersHorizontal,
+  Keyboard,
+  FileImage,
+  CloudUpload,
   type IconNode,
 } from "lucide";
+
+const tabIds = ["general", "keys", "file", "upload"] as const;
+const tabIcons: Record<(typeof tabIds)[number], IconNode> = {
+  general: SlidersHorizontal,
+  keys: Keyboard,
+  file: FileImage,
+  upload: CloudUpload,
+};
 
 type SettingsKey = Extract<I18nKey, `settings.${string}`> extends `settings.${infer N}`
   ? N
@@ -157,7 +169,7 @@ export function mountSettings(
     stopRecording();
     persist();
     setLanguage(original.language);
-    container.innerHTML = `<section class="settings-view"><header class="settings-heading"><h1>${c.title}</h1></header>${!native ? `<p class="settings-preview">${c.desktop}</p>` : ""}<div class="settings-tabs" role="tablist" aria-label="${c.title}">${(["general", "keys", "file", "upload"] as const).map((id) => `<button type="button" role="tab" id="settings-tab-${id}" aria-selected="${id === active}" aria-controls="settings-panel" tabindex="${id === active ? 0 : -1}" data-tab="${id}">${c[id]}</button>`).join("")}</div><form class="settings-form"><div id="settings-panel" role="tabpanel" aria-labelledby="settings-tab-${active}" class="settings-panel"></div><footer class="settings-footer"><p class="settings-status ${error ? "is-error" : ""}" role="status" aria-live="polite">${esc(status)}</p><div><button type="button" class="settings-cancel">${c.cancel}</button><button type="submit" class="settings-save" ${busy ? "disabled" : ""}>${busy ? c.saving : c.save}</button></div></footer></form></section>`;
+    container.innerHTML = `<section class="settings-view"><header class="settings-heading"><h1>${c.title}</h1></header>${!native ? `<p class="settings-preview">${c.desktop}</p>` : ""}<div class="settings-body"><div class="settings-tabs" role="tablist" aria-label="${c.title}" aria-orientation="vertical">${tabIds.map((id) => `<button type="button" role="tab" id="settings-tab-${id}" aria-selected="${id === active}" aria-controls="settings-panel" tabindex="${id === active ? 0 : -1}" data-tab="${id}"><span>${c[id]}</span></button>`).join("")}</div><form class="settings-form"><div id="settings-panel" role="tabpanel" aria-labelledby="settings-tab-${active}" class="settings-panel"></div><footer class="settings-footer"><p class="settings-status ${error ? "is-error" : ""}" role="status" aria-live="polite">${esc(status)}</p><div><button type="button" class="settings-cancel">${c.cancel}</button><button type="submit" class="settings-save" ${busy ? "disabled" : ""}>${busy ? c.saving : c.save}</button></div></footer></form></div></section>`;
     view = container.querySelector<HTMLElement>(".settings-view")!;
     view.setAttribute("aria-busy", String(busy));
     const panel = container.querySelector<HTMLElement>(".settings-panel")!;
@@ -168,14 +180,19 @@ export function mountSettings(
       hint = c.nativeOnly,
     ) =>
       `<label class="settings-toggle"><span>${c[field as keyof typeof c]}${hint && (field === "launchAtStartup" || disabled) ? `<small>${hint}</small>` : ""}</span><input type="checkbox" role="switch" data-field="${field}" ${draft[field] ? "checked" : ""} ${disabled ? "disabled" : ""}></label>`;
+    const segmented = (
+      field: "language" | "format",
+      options: Array<[string, string]>,
+    ) =>
+      `<div class="settings-segment" role="radiogroup" aria-label="${c[field]}">${options.map(([value, label]) => `<label><input type="radio" name="settings-${field}" data-field="${field}" value="${value}" ${draft[field] === value ? "checked" : ""}><span>${label}</span></label>`).join("")}</div>`;
     if (active === "general")
-      panel.innerHTML = `<h2>${c.system}</h2><div class="settings-toggle-list settings-startup">${toggle("launchAtStartup", !native, native ? c.startupHint : c.nativeOnly)}</div><h2>${c.behavior}</h2><div class="settings-toggle-list">${(["autoCopyLink", "closeAfterUpload", "notifications", "rememberRegion"] as const).map((k) => toggle(k)).join("")}${toggle("showCursor", !native || !/Win/i.test(navigator.platform), c.cursorHint)}</div><label class="settings-field">${c.language}<select data-field="language"><option value="tr" ${draft.language === "tr" ? "selected" : ""}>Türkçe</option><option value="en" ${draft.language === "en" ? "selected" : ""}>English</option></select></label>`;
+      panel.innerHTML = `<h2>${c.system}</h2><div class="settings-toggle-list settings-startup">${toggle("launchAtStartup", !native, native ? c.startupHint : c.nativeOnly)}</div><h2>${c.behavior}</h2><div class="settings-toggle-list">${(["autoCopyLink", "closeAfterUpload", "notifications", "rememberRegion"] as const).map((k) => toggle(k)).join("")}${toggle("showCursor", !native || !/Win/i.test(navigator.platform), c.cursorHint)}</div><div class="settings-field settings-inline"><span>${c.language}</span>${segmented("language", [["tr", "Türkçe"], ["en", "English"]])}</div>`;
     if (active === "keys")
-      panel.innerHTML = `<h2>${c.keys}</h2><p class="settings-help">${c.keyHint}</p>${actions.map((a) => `<section class="settings-shortcut-row"><h3>${c[a]}</h3><div class="settings-key-list">${draft.shortcuts[a].map((key, i) => `<span class="settings-key"><kbd>${esc(key.replace("CommandOrControl", "Ctrl / ⌘"))}</kbd><button type="button" data-remove="${a}:${i}" aria-label="${esc(c[a] + " · " + key + " ×")}">×</button></span>`).join("") || `<span class="settings-help">${c.disabled}</span>`}<button type="button" class="settings-add" data-record="${a}" aria-label="${c[a]} · ${c.add}">+ ${c.add}</button></div></section>`).join("")}<p class="settings-disclosure">${c.disclosure}</p>`;
+      panel.innerHTML = `<p class="settings-help">${c.keyHint}</p><div class="settings-shortcut-list">${actions.map((a) => `<section class="settings-shortcut-row"><h3>${c[a]}</h3><div class="settings-key-list">${draft.shortcuts[a].map((key, i) => `<span class="settings-key"><kbd>${esc(key.replace("CommandOrControl", "Ctrl / ⌘"))}</kbd><button type="button" data-remove="${a}:${i}" aria-label="${esc(c[a] + ": " + key)}">×</button></span>`).join("") || `<span class="settings-help settings-empty-key">${c.disabled}</span>`}<button type="button" class="settings-add" data-record="${a}" aria-label="${c[a]}: ${c.add}">+ ${c.add}</button></div></section>`).join("")}</div><p class="settings-disclosure">${c.disclosure}</p>`;
     if (active === "file")
-      panel.innerHTML = `<h2>${c.file}</h2><p class="settings-help">${c.fileHint}</p><label class="settings-field">${c.format}<select data-field="format"><option value="png" ${draft.format === "png" ? "selected" : ""}>PNG</option><option value="jpeg" ${draft.format === "jpeg" ? "selected" : ""}>JPEG</option></select></label><label class="settings-field">${c.quality}<div class="settings-range"><input type="range" data-field="jpegQuality" min="1" max="100" value="${draft.jpegQuality}" ${draft.format === "png" ? "disabled" : ""}><output>${draft.jpegQuality}%</output></div></label><label class="settings-field">${c.directory}<input data-field="saveDirectory" value="${esc(draft.saveDirectory)}" placeholder="${/Mac/i.test(navigator.platform) ? "/Users/…/Pictures" : "C:\\Users\\…\\Pictures"}" ${!native ? "disabled" : ""}><small>${!native ? c.nativeOnly : c.directoryHint}</small></label>`;
+      panel.innerHTML = `<p class="settings-help">${c.fileHint}</p><div class="settings-field settings-inline"><span>${c.format}</span>${segmented("format", [["png", "PNG"], ["jpeg", "JPEG"]])}</div><label class="settings-field">${c.quality}<div class="settings-range"><input type="range" data-field="jpegQuality" min="1" max="100" value="${draft.jpegQuality}" ${draft.format === "png" ? "disabled" : ""}><output>${draft.jpegQuality}%</output></div></label><label class="settings-field">${c.directory}<input data-field="saveDirectory" value="${esc(draft.saveDirectory)}" placeholder="${/Mac/i.test(navigator.platform) ? "/Users/…/Pictures" : "C:\\Users\\…\\Pictures"}" ${!native ? "disabled" : ""}><small>${!native ? c.nativeOnly : c.directoryHint}</small></label>`;
     if (active === "upload")
-      panel.innerHTML = `<h2>${c.upload}</h2><p class="settings-disclosure">${c.disclosure}</p><label class="settings-field">${c.provider}<select data-field="uploadProvider"><option value="custom" selected>${c.custom}</option></select><small>${c.lightshotNote}</small></label>${draft.uploadProvider === "custom" ? `<label class="settings-field">${c.endpoint}<input data-field="uploadEndpoint" type="url" placeholder="https://example.com/upload" value="${esc(draft.uploadEndpoint)}" required></label>` : ""}<label class="settings-field">${c.proxy}<input data-field="proxyUrl" type="text" autocomplete="off" spellcheck="false" placeholder="http://server:8080" value="${esc(draft.proxyUrl)}" ${!native ? "disabled" : ""}><small>${!native ? c.nativeOnly : c.proxyHint}</small></label>`;
+      panel.innerHTML = `<p class="settings-disclosure">${c.disclosure}</p><label class="settings-field">${c.provider}<select data-field="uploadProvider"><option value="custom" selected>${c.custom}</option></select><small>${c.lightshotNote}</small></label>${draft.uploadProvider === "custom" ? `<label class="settings-field">${c.endpoint}<input data-field="uploadEndpoint" type="url" placeholder="https://example.com/upload" value="${esc(draft.uploadEndpoint)}" required></label>` : ""}<label class="settings-field">${c.proxy}<input data-field="proxyUrl" type="text" autocomplete="off" spellcheck="false" placeholder="http://server:8080" value="${esc(draft.proxyUrl)}" ${!native ? "disabled" : ""}><small>${!native ? c.nativeOnly : c.proxyHint}</small></label>`;
     const focusTab = () =>
       container
         .querySelector<HTMLButtonElement>(`[data-tab="${active}"]`)!
@@ -194,17 +211,18 @@ export function mountSettings(
         btn.onkeydown = (e) => {
           if (
             !busy &&
-            ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)
+            ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)
           ) {
             e.preventDefault();
-            const ids = ["general", "keys", "file", "upload"];
+            const ids: readonly string[] = tabIds;
+            const next = e.key === "ArrowRight" || e.key === "ArrowDown";
             let i = ids.indexOf(active);
             i =
               e.key === "Home"
                 ? 0
                 : e.key === "End"
-                  ? 3
-                  : (i + (e.key === "ArrowRight" ? 1 : 3)) % 4;
+                  ? ids.length - 1
+                  : (i + (next ? 1 : ids.length - 1)) % ids.length;
             active = ids[i];
             status = "";
             error = false;
@@ -230,11 +248,14 @@ export function mountSettings(
           persist();
           if (["language", "format", "uploadProvider"].includes(field)) {
             render();
-            container
-              .querySelector<HTMLInputElement | HTMLSelectElement>(
+            (
+              container.querySelector<HTMLInputElement>(
+                `[data-field="${field}"]:checked`,
+              ) ??
+              container.querySelector<HTMLInputElement | HTMLSelectElement>(
                 `[data-field="${field}"]`,
               )
-              ?.focus();
+            )?.focus();
           } else {
             input.removeAttribute("aria-invalid");
             input.removeAttribute("aria-describedby");
@@ -319,7 +340,7 @@ export function mountSettings(
           HTMLInputElement | HTMLSelectElement | HTMLButtonElement
         >("input,select,button")
         .forEach((control) => (control.disabled = true));
-    const appendIcon = (selector: string, node: IconNode) =>
+    const appendIcon = (selector: string, node: IconNode, size = 14) =>
       container
         .querySelectorAll<HTMLButtonElement>(selector)
         .forEach((button) => {
@@ -327,8 +348,8 @@ export function mountSettings(
             node[0],
             {
               ...node[1],
-              width: 14,
-              height: 14,
+              width: size,
+              height: size,
               "stroke-width": 1.8,
               "aria-hidden": "true",
             },
@@ -342,6 +363,7 @@ export function mountSettings(
     container
       .querySelectorAll<HTMLButtonElement>("[data-record]")
       .forEach((button) => (button.textContent = c.add));
+    tabIds.forEach((id) => appendIcon(`[data-tab="${id}"]`, tabIcons[id], 16));
     appendIcon("[data-remove]", X);
     appendIcon("[data-record]", Plus);
     appendIcon(".settings-cancel", RotateCcw);

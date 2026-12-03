@@ -207,14 +207,13 @@ async function start() {
           )}</kbd>`,
       )
       .join("");
-    content.innerHTML = `<div class="capture-home"><section class="capture-ready" aria-labelledby="capture-title">
-      <div class="capture-symbol">${icon("scan")}</div><h1 id="capture-title">${t("capture.title")}</h1>
-      <p>${t("capture.subtitle")}</p>
-      <button class="primary" id="capture-now">${icon("scan")}<span>${native ? t("capture.selectArea") : t("capture.openDemo")}</span></button>
-      <div class="shortcut-chips">${native ? shortcuts || `<span>${t("capture.noShortcut")}</span>` : `<span>${t("capture.demoHint")}</span>`}</div>
-      </section><div class="quick-actions" aria-label="${t("capture.otherActions")}">
-      <button id="fullscreen">${icon("monitor")}<span>${t("capture.fullscreen")}<small>${t("capture.fullscreenHint")}</small></span>${icon("arrow-up-right")}</button>
-      <button id="record-now">${icon("video")}<span>${t("capture.record")}<small>${t("capture.recordHint")}</small></span>${icon("arrow-right")}</button></div></div>`;
+    content.innerHTML = `<section class="capture-home" aria-labelledby="capture-title">
+      <header class="home-head"><h1 id="capture-title">${t("capture.title")}</h1><p>${t("capture.lead")}</p></header>
+      <div class="launcher">
+        <button type="button" class="launch launch-primary" id="capture-now"><span class="launch-icon">${icon("scan")}</span><span class="launch-text"><strong>${native ? t("capture.selectArea") : t("capture.openDemo")}</strong><small>${t("capture.subtitle")}</small></span><span class="launch-keys">${native ? shortcuts || t("capture.noShortcut") : t("capture.demoHint")}</span></button>
+        <button type="button" class="launch" id="fullscreen"><span class="launch-icon">${icon("monitor")}</span><span class="launch-text"><strong>${t("capture.fullscreen")}</strong><small>${t("capture.fullscreenHint")}</small></span>${icon("arrow-up-right")}</button>
+        <button type="button" class="launch launch-rec" id="record-now"><span class="launch-icon">${icon("video")}</span><span class="launch-text"><strong>${t("capture.record")}</strong><small>${t("capture.recordHint")}</small></span>${icon("arrow-right")}</button>
+      </div></section>`;
     function captureButton(id: string, action: CaptureAction) {
       const button = content.querySelector<HTMLButtonElement>(id)!;
       button.onclick = async () => {
